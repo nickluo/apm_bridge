@@ -148,6 +148,24 @@ def test_default_parameters_and_model():
     assert model.throttle(float("nan")) == model.u_idle
 
 
+def test_landed_state_profiles_match_the_unit_test():
+    """landed_state_test.cpp drives two parameter sets by hand (its sim() and real()): the simulator
+    profile and the real vehicle's. A yaml edit must not leave them testing stale values."""
+    def landed(name):
+        params = yaml.safe_load((ROOT / "parameters" / name).read_text())["custom_link_bridge"]["ros__parameters"]
+        return params["landed"]
+    simulator = landed("sitl_parameters.yaml")
+    assert simulator == {"airborne_altitude": 0.5, "landing_altitude": 0.3, "takeoff_confirm_time": 0.5,
+                         "landing_confirm_time": 1.0, "altitude_ema_window": 100, "vertical_speed_window": 0.3}
+    vehicle = landed("custom_link_parameters.yaml")
+    assert vehicle == {"airborne_altitude": 0.5, "landing_altitude": 0.2, "takeoff_confirm_time": 0.5,
+                       "landing_confirm_time": 1.0, "ground_reference_from_disarmed": True,
+                       "altitude_ema_window": 20, "vertical_speed_window": 0.3}
+    # the types the node declares: an int window, a double span, a bool switch
+    assert isinstance(simulator["altitude_ema_window"], int) and isinstance(simulator["vertical_speed_window"], float)
+    assert isinstance(vehicle["ground_reference_from_disarmed"], bool)
+
+
 def duty_samples(force_of_duty, collective, u_idle=pm.DEFAULT_U_IDLE):
     return [(force_of_duty(pm.collective_to_duty(c, u_idle)), c) for c in collective]
 
