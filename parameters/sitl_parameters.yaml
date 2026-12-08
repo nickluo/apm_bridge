@@ -8,7 +8,10 @@ custom_link_bridge:
     battery.capacity_mah: 0.0
 
     # Camera intrinsics of the images the tracker measures its boxes in. The same parameters and
-    # rules as drone_interceptor (config/relative_imm_ukf_params.yaml): keep the two blocks alike.
+    # rules as drone_interceptor's camera block - but the VALUES here are the simulator's: that
+    # package's config/relative_imm_ukf_params.yaml is the real machine's profile since
+    # 2026-12-07 (real camera 1920x1200 / 71.51 deg), and the AirSim mission writes the node's
+    # camera from --img-w/--img-h/--hfov for a simulator flight. Do not copy them across.
     # The MISSION gimbal loop derives the target line of sight from the box centre in px.
     # Intrinsics source - exactly one must be valid, or the node refuses to start:
     #   fov_deg:     horizontal FOV in (0,180): fx = fy = (width_px/2) / tan(fov/2), principal
@@ -90,10 +93,20 @@ custom_link_bridge:
       throttle_ema_window: 5 # EMA window in control cycles (alpha = 2/(N+1)); <2 = off.
     rc:
       control_timeout: 0.5
+    # Landed-state detection (landed_state.h). The airborne threshold has to stand well above what it
+    # compares: the simulator's barometric altitude carries independent noise of ~0.23 m per environment
+    # frame (20 Hz), ~0.06 m after the 100-frame EMA below, and the launcher keeps tracking the target
+    # after arming, which really lifts the craft 2-6 cm. Until 2026-12-07 this was 0.1 / 0.05 with a
+    # 20-frame EMA and a frame-to-frame vertical speed: about 5% of the flights parked armed on the
+    # launcher were declared IN_AIR, and the interceptor flew them without the launch boost.
+    # 0.5 m is the real vehicle's value. The landing threshold is 0.3 m because a return-to-home landing
+    # rests 0.19 m above the tray (ON_GROUND returns 2-3 s after touchdown).
     landed:
-      airborne_altitude: 0.1
-      landing_altitude: 0.05
+      airborne_altitude: 0.5
+      landing_altitude: 0.3
       takeoff_confirm_time: 0.5
       landing_confirm_time: 1.0
+      altitude_ema_window: 100 # EMA window in medium-link frames (about 1 s), alpha = 2/(N+1); 1 = off.
+      vertical_speed_window: 0.3 # s, difference span of the vertical speed; 0 = consecutive frames (~2 m/s noise).
     imu:
       frame_id: "base_link"

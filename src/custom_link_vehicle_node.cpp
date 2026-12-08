@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -21,6 +22,26 @@ namespace
     // (nanotrack 5 帧惯性耗尽到重初始化), 留 1.0 s 覆盖重捕周期。任务监督层另有
     // "丢失 2 s 结束交战" 兜底, 短宽限不会放大陈旧锁定的风险。
     constexpr double TRACKING_HOLDOVER_S = 1.0;
+
+    // 落地判定日志里的两个输入量 (landed_state.h)。仿真里还没见过未解锁的帧时没有可用的高度, 写 n/a。
+    std::string landedHeightText(const apm_bridge::LandedStateDetector &detector)
+    {
+        if (!detector.heightValid())
+            return "n/a (no disarmed frame seen yet)";
+        char text[64];
+        std::snprintf(text, sizeof(text), "baro height %.2f m above the %s", detector.relativeAltitude(),
+                      detector.heightReferenced() ? "disarmed reference" : "FC's baro zero");
+        return text;
+    }
+
+    std::string landedSpeedText(const apm_bridge::LandedStateDetector &detector)
+    {
+        if (!detector.heightValid())
+            return "n/a";
+        char text[32];
+        std::snprintf(text, sizeof(text), "vertical speed %.2f m/s", detector.verticalSpeed());
+        return text;
+    }
 
     static double normalizeAngle(double a)
     {
@@ -101,6 +122,11 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
     this->declare_parameter<double>("landed.landing_altitude", 0.2);
     this->declare_parameter<double>("landed.takeoff_confirm_time", 0.5);
     this->declare_parameter<double>("landed.landing_confirm_time", 1.0);
+    // 落地判定的三个输入量 (landed_state.h)。默认值 = 2026-12-08 之前的行为: 高度不滤波、垂直速度
+    // 取相邻两帧差分; 真机默认不用上锁前的参考 (高度 = 飞控自己的气压高度, 相对它的上电校准零点)。
+    this->declare_parameter<int>("landed.altitude_ema_window", 1);
+    this->declare_parameter<double>("landed.vertical_speed_window", 0.0);
+    this->declare_parameter<bool>("landed.ground_reference_from_disarmed", false);
 
     this->get_parameter("gravity_const", gravity);
     this->get_parameter("mass", mass);
@@ -176,15 +202,31 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
     linear_acceleration_variance = acc_stddev * acc_stddev;
     this->get_parameter("imu.frame_id", imu_frame_id);
     this->get_parameter("rc.control_timeout", control_timeout);
-    this->get_parameter("landed.airborne_altitude", airborne_altitude);
-    this->get_parameter("landed.landing_altitude", landing_altitude);
-    this->get_parameter("landed.takeoff_confirm_time", takeoff_confirm_time_s);
-    this->get_parameter("landed.landing_confirm_time", landing_confirm_time_s);
-    if (!std::isfinite(airborne_altitude) || !std::isfinite(landing_altitude) ||
-        !std::isfinite(takeoff_confirm_time_s) || !std::isfinite(landing_confirm_time_s) ||
-        airborne_altitude <= 0.0 || landing_altitude < 0.0 || landing_altitude >= airborne_altitude ||
-        takeoff_confirm_time_s <= 0.0 || landing_confirm_time_s <= 0.0)
-        throw std::invalid_argument("Invalid landed-state detection parameters");
+    apm_bridge::LandedStateDetector::Parameters landed;
+    this->get_parameter("landed.airborne_altitude", landed.airborne_altitude);
+    this->get_parameter("landed.landing_altitude", landed.landing_altitude);
+    this->get_parameter("landed.takeoff_confirm_time", landed.takeoff_confirm_time);
+    this->get_parameter("landed.landing_confirm_time", landed.landing_confirm_time);
+    this->get_parameter("landed.altitude_ema_window", landed.altitude_ema_window);
+    this->get_parameter("landed.vertical_speed_window", landed.vertical_speed_window);
+    this->get_parameter("landed.ground_reference_from_disarmed", landed.reference_from_disarmed);
+    // 仿真 (AirSim) 报的是绝对海拔, 不是相对发射面的高度: 没有上锁前的参考就不判定。
+    landed.reference_required = airsim_enabled;
+    const std::string landed_error = apm_bridge::LandedStateDetector::validate(landed);
+    if (!landed_error.empty())
+        throw std::invalid_argument(landed_error);
+    landed_detector.configure(landed);
+    const std::string speed_window = landed.vertical_speed_window > 0.0
+        ? "over a " + std::to_string(landed.vertical_speed_window).substr(0, 4) + " s window"
+        : "the difference between consecutive frames";
+    const std::string height_kind = landed.reference_required || landed.reference_from_disarmed
+        ? "height above the disarmed reference" : "height above the FC's own baro zero";
+    RCLCPP_INFO(this->get_logger(),
+                "Landed-state detection: in air at %.2f m for %.1f s, on ground at %.2f m for %.1f s "
+                "(%s); altitude EMA over %d frame(s); vertical speed %s",
+                landed.airborne_altitude, landed.takeoff_confirm_time, landed.landing_altitude,
+                landed.landing_confirm_time, height_kind.c_str(), landed.altitude_ema_window,
+                speed_window.c_str());
     if (airsim_enabled && (voltage_compensation || baro_compensation))
         throw std::invalid_argument("AirSim SITL requires voltage_compensation=false and baro_compensation=false");
     if (airsim_enabled &&
@@ -808,30 +850,8 @@ void CustomLinkVehicleNode::handleMedium(const custom_link::protocol::PayloadMed
     rcTriggerUpdate(p.rc, 16);
 
     const double alt = p.baro_alt_cm * 0.01; // cm -> m
-    if (airsim_enabled)
-    {
-        // SITL reports absolute barometric altitude, not height above the launch surface.
-        const double filtered = sitl_altitude_ema.filter(alt);
-        if (armed_feedback_valid && !armed.load())
-        {
-            sitl_ground_altitude = filtered;
-            sitl_ground_valid = true;
-        }
-        altitude_m.store(filtered - sitl_ground_altitude);
-    }
-    else
-    {
-        altitude_m.store(alt);
-    }
-    const double relative_altitude = altitude_m.load();
-    if (previous_altitude_us != 0 && hostUs > previous_altitude_us) {
-        const double dt = static_cast<double>(hostUs - previous_altitude_us) * 1.0e-6;
-        const double velocity = (relative_altitude - previous_altitude_m) / dt;
-        if (std::isfinite(velocity) && dt <= 1.0)
-            vertical_velocity_mps.store(std::clamp(velocity, -10.0, 10.0));
-    }
-    previous_altitude_m = relative_altitude;
-    previous_altitude_us = hostUs;
+    // 落地判定的输入 (landed_state.h): 高度相对上锁前的地面参考。/fpv/altitude 仍是飞控原始气压高度。
+    landed_detector.updateAltitude(alt, hostUs, armed.load(), armed_feedback_valid);
     std_msgs::msg::Float64 altitude;
     altitude.data = alt;
     altitude_pub->publish(altitude);
@@ -1124,53 +1144,30 @@ void CustomLinkVehicleNode::publishState(uint32_t mode_flags, bool is_armed)
         trigger_pub->publish(std::move(trigger));
     }
 
-    const double alt = altitude_m.load();
-    const double vertical_velocity = vertical_velocity_mps.load();
+    // 落地状态 (landed_state.h): 输入在 handleMedium 里逐帧准备, 这里按慢帧 (10 Hz) 判定一次。
     const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    const uint8_t in_air = mavros_msgs::msg::ExtendedState::LANDED_STATE_IN_AIR;
-    const uint8_t on_ground = mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND;
-
-    if (airsim_enabled && !sitl_ground_valid)
+    static_assert(static_cast<uint8_t>(apm_bridge::LandedState::Undefined) ==
+                      mavros_msgs::msg::ExtendedState::LANDED_STATE_UNDEFINED &&
+                  static_cast<uint8_t>(apm_bridge::LandedState::OnGround) ==
+                      mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND &&
+                  static_cast<uint8_t>(apm_bridge::LandedState::InAir) ==
+                      mavros_msgs::msg::ExtendedState::LANDED_STATE_IN_AIR,
+                  "LandedState must keep the ExtendedState.landed_state values");
+    const apm_bridge::LandedState landed = landed_detector.update(is_armed, now_us);
+    const uint8_t landed_code = static_cast<uint8_t>(landed);
+    if (landed_state.exchange(landed_code) != landed_code)
     {
-        landed_state.store(mavros_msgs::msg::ExtendedState::LANDED_STATE_UNDEFINED);
-        landed_candidate_state = mavros_msgs::msg::ExtendedState::LANDED_STATE_UNDEFINED;
-        landed_candidate_since_us = 0;
+        // 每次变化记一行 (含当时的输入量): 没有地面发射判定的架次靠它归因
+        RCLCPP_INFO(this->get_logger(), "Landed state -> %s (%s, %s)",
+                    apm_bridge::landedStateName(landed), landedHeightText(landed_detector).c_str(),
+                    landedSpeedText(landed_detector).c_str());
+    }
+    // 放在"状态变化"之外: 桥在飞控已解锁时才启动 (空中重启) 的话状态从一开始就是 UNDEFINED,
+    // 没有"变化"可报, 而仿真里见不到未解锁的帧就永远不会有参考。
+    if (airsim_enabled && landed == apm_bridge::LandedState::Undefined &&
+        !landed_detector.referenceValid())
         RCLCPP_WARN_ONCE(this->get_logger(), "SITL ground reference unavailable; landed state is undefined");
-    }
-    else if (!is_armed)
-    {
-        landed_state.store(on_ground);
-        landed_candidate_state = on_ground;
-        landed_candidate_since_us = 0;
-    }
-    else
-    {
-        uint8_t candidate = mavros_msgs::msg::ExtendedState::LANDED_STATE_UNDEFINED;
-        if (landed_state.load() == in_air) {
-            if (alt <= landing_altitude && std::abs(vertical_velocity) <= 0.35)
-                candidate = on_ground;
-        }
-        else if (alt <= landing_altitude && std::abs(vertical_velocity) <= 0.35) {
-            candidate = on_ground;
-        }
-        else if (alt >= airborne_altitude &&
-                 (vertical_velocity >= 0.05 || alt >= airborne_altitude + 0.2)) {
-            candidate = in_air;
-        }
-
-        if (candidate != landed_candidate_state) {
-            landed_candidate_state = candidate;
-            landed_candidate_since_us = candidate == mavros_msgs::msg::ExtendedState::LANDED_STATE_UNDEFINED
-                ? 0 : now_us;
-        }
-        if (candidate != mavros_msgs::msg::ExtendedState::LANDED_STATE_UNDEFINED &&
-            landed_candidate_since_us != 0) {
-            const double confirmation_s = candidate == in_air ? takeoff_confirm_time_s : landing_confirm_time_s;
-            if (now_us - landed_candidate_since_us >= static_cast<int64_t>(confirmation_s * 1.0e6))
-                landed_state.store(candidate);
-        }
-    }
 
     mavros_msgs::msg::State state;
     state.header.stamp = this->now();
@@ -1600,8 +1597,22 @@ void CustomLinkVehicleNode::rcTriggerUpdate(const uint16_t *channels, size_t cou
                     toggled = false;
                     return;
                 }
-                RCLCPP_INFO(this->get_logger(), "Tracker Triggered : %s (vision=%d radar=%d)",
-                            msg->frame_id.c_str(), in_tracking.load(), radar_tracking.load());
+                if (msg->frame_id == "MISSION")
+                {
+                    // 触发瞬间的落地判定及其输入量: 拦截节点只在此刻读一次落地状态决定是否助推,
+                    // 没有地面发射判定的架次靠这一行归因 (批处理按 "Tracker Triggered : MISSION" 子串匹配)。
+                    RCLCPP_INFO(this->get_logger(),
+                                "Tracker Triggered : MISSION (vision=%d radar=%d; landed %s, %s, %s)",
+                                in_tracking.load(), radar_tracking.load(),
+                                apm_bridge::landedStateName(static_cast<apm_bridge::LandedState>(landed_state.load())),
+                                landedHeightText(landed_detector).c_str(),
+                                landedSpeedText(landed_detector).c_str());
+                }
+                else
+                {
+                    RCLCPP_INFO(this->get_logger(), "Tracker Triggered : %s (vision=%d radar=%d)",
+                                msg->frame_id.c_str(), in_tracking.load(), radar_tracking.load());
+                }
                 trigger_pub->publish(std::move(msg));
             }
         }

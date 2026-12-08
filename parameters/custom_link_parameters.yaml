@@ -88,11 +88,21 @@ custom_link_bridge:
       # false 以免每次上电都打断正常接收。
       bind_rx_on_connect: true
 
+    # 落地判定 (landed_state.h)。2026-12-08 起高度取“相对解锁前最后一帧的高度”, 不再依赖飞控自己的
+    # 气压零点 (上电校准处) —— 托盘若比上电处高 0.7 m 以上, 旧逻辑每次触发都判 IN_AIR、不助推。桥在
+    # 解锁之后才启动时没有参考, 退回飞控零点 (原行为)。参考在每个未解锁帧重新取: “在地面”指“飞控上一次
+    # 上锁时所在处”, 空中上锁再解锁后状态会停在 ON_GROUND。高度经 20 帧低通 (白噪声降到约四分之一,
+    # 漂移和振动不滤), 垂直速度取 0.3 s 窗口差分。
+    # 这三个新键只经过单元测试, 真机气压噪声没有量过: 首次外场使用前按 README “Landed state” 一节的
+    # “Bench check” 在台架上过一遍 (载具放在比飞控气压零点高 1 m 以上的台子上, 桥先于解锁启动)。
     landed:
       airborne_altitude: 0.5
       landing_altitude: 0.2
       takeoff_confirm_time: 0.5
       landing_confirm_time: 1.0
+      ground_reference_from_disarmed: true # 高度相对解锁前最后一帧, 而不是飞控的气压零点
+      altitude_ema_window: 20 # EMA 窗口 (中频帧数, 约 0.2 s), α = 2/(N+1); 1 = 不滤波 (2026-12-08 之前)
+      vertical_speed_window: 0.3 # s, 垂直速度的差分窗口; 0 = 相邻两帧差分 (2026-12-08 之前)
 
     # 相机内参 —— 跟踪器测量目标框所用的图像。参数与规则和 drone_interceptor 完全一致
     # (config/relative_imm_ukf_params.yaml 的 camera 段), 两处请保持相同。

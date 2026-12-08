@@ -44,6 +44,7 @@
 #include "quadratic_thrust_model.h"
 #include "ema_filter.h"
 #include "throttle_ramp.h"
+#include "landed_state.h"
 #include "camera_intrinsics.h"
 #include "gimbal_interface.h"
 #include "target_los.h"
@@ -238,7 +239,6 @@ namespace custom_link_bridge
         double linear_acceleration_variance = 0.0;
 
         double control_timeout = 0.5;
-        double airborne_altitude = 0.5;
         double rate_limit_dps = 0.0;      // 发送前角速度限幅 (deg/s), 0 = 不限制
         double angle_limit_deg = 0.0;     // 角度模式 roll/pitch 限幅 (deg), 0 = 不限制
 
@@ -287,21 +287,12 @@ namespace custom_link_bridge
         std::atomic<double> tracking_hold_s{0.0};
         std::atomic_bool radar_tracking{false};
         std::atomic_bool in_mission{false};
-        std::atomic<double> altitude_m{0.0};
-        std::atomic<double> vertical_velocity_mps{0.0};
-        apm_bridge::EMAFilter<double, 1> sitl_altitude_ema{20};
-        double sitl_ground_altitude = 0.0;
-        bool sitl_ground_valid = false;
+        // 落地判定 (landed_state.h): 只在链路读取线程使用 (handleMedium 逐帧喂高度, publishState 按慢帧
+        // 判定); 结论经 landed_state 交给其它线程。
+        apm_bridge::LandedStateDetector landed_detector;
         bool armed_feedback_valid = false;
         /// 上次 /fpv/offboard 日志电平：2 Hz level 保活连续同电平，仅变化时记日志。
         std::optional<bool> last_offboard_log_level;
-        double previous_altitude_m = 0.0;
-        int64_t previous_altitude_us = 0;
-        double landing_altitude = 0.2;
-        double takeoff_confirm_time_s = 0.5;
-        double landing_confirm_time_s = 1.0;
-        uint8_t landed_candidate_state = mavros_msgs::msg::ExtendedState::LANDED_STATE_UNDEFINED;
-        int64_t landed_candidate_since_us = 0;
 
         std::atomic_bool in_hover{false};
         std::atomic_bool use_rate{false};
