@@ -699,6 +699,99 @@ Euler slots in `orientation_covariance[0:3]`. Angular velocity is derived from
 successive camera poses, and marked unavailable until two poses arrive.
 Camera API failure is logged and does not stop custom-link flight telemetry.
 
+## Landed state (`/mavros/extended_state`)
+
+`landed_state.h` derives `landed_state` from the barometric altitude of the
+medium frames (about 100 Hz) and publishes it with every slow frame (10 Hz):
+`ON_GROUND` whenever the FC is disarmed, otherwise a debounced verdict. The
+state machine is the original one. The height above the ground reference must
+stay at or above `landed.airborne_altitude` for `landed.takeoff_confirm_time`
+to declare `IN_AIR` (climbing at ≥ 0.05 m/s, or 0.2 m above the threshold), and
+at or below `landed.landing_altitude` with a vertical speed under 0.35 m/s for
+`landed.landing_confirm_time` to return to `ON_GROUND`. The ground reference is
+the filtered height of the last disarmed frame, frozen when the FC arms. The
+interceptor node reads the state once, at its MISSION trigger: `ON_GROUND`
+there arms the launch boost. `/fpv/altitude` always carries the FC's original
+barometric altitude (absolute in the simulator).
+
+The inputs were changed on 2026-12-08 (the simulator's barometer carries
+independent noise of about 0.23 m per 20 Hz environment frame):
+
+- `landed.altitude_ema_window`: EMA window of the height in medium frames
+  (`alpha = 2/(N+1)`, the convention of `link.throttle_ema_window`; 1 = no
+  filtering). While the craft is not known to be armed, a jump of more than 2 m
+  between two consecutive raw samples (a simulator reset, the craft put back)
+  reseeds the filter. A height step of 0.3–2 m at most about 0.7 s before
+  arming still leaves part of the filter's lag frozen as the reference (with
+  the simulator's 100-frame window; about 0.1 s, upward steps only, with the
+  real vehicle's 20-frame window).
+- `landed.vertical_speed_window`: difference span of the vertical speed in
+  seconds (0 = consecutive frames, the original behaviour). On the simulator
+  the frame-to-frame speed is noise of about 2 m/s: the landing condition was
+  unreachable and `IN_AIR` stayed until disarm.
+- `landed.ground_reference_from_disarmed` (real vehicle): the height is taken
+  relative to the last disarmed frame instead of the FC's own barometric zero
+  (where the FC was powered on or last zeroed). The simulator always did;
+  the real vehicle had no reference before. A launcher tray 0.7 m or more
+  above that place no longer reads `IN_AIR` at every trigger. Without a
+  disarmed frame (bridge started with the FC armed) it falls back to the FC's
+  zero, as before. In the simulator the reference is always required: until a
+  disarmed frame was seen the state is `UNDEFINED`.
+
+The reference is retaken on every disarmed frame, wherever the craft is, on
+both vehicles: "on the ground" means "where the FC was last disarmed". After
+an in-air disarm and re-arm the state is therefore `ON_GROUND` at altitude
+until the next disarm. The real vehicle's previous code happened to return
+`IN_AIR` there (0.7 m or more above its zero); an in-air disarm is not a
+landing.
+
+Until 2026-12-07 the simulator profile ran 0.10 / 0.05 m with a 20-frame EMA
+and the frame-to-frame speed. Armed and parked on the launcher, about 5% of
+the flights were declared `IN_AIR` (79 flights: acceptance 0/22, latch 1/22,
+fast 1/18, user 3/17; the launcher keeps tracking the target after arming and
+lifts the craft 2–6 cm) and the interceptor flew them without the launch
+boost. With the values now in the profiles, the unit test's Monte Carlo has
+no such flight in 20000 simulator flights armed for 6.2 s and none in 3000
+armed for 156 s; with the real-vehicle profile's parameters and 0.08 m of
+white noise on every medium frame it has none in 1000. The real barometer is
+not modelled there: it updates far slower than the medium frames (the EMA
+reduces white noise to roughly a quarter, less at low update rates) and its
+vibration and drift are not measured.
+
+Every change of state is one line in the bridge log (`Landed state -> ...`,
+with the height and the speed behind it), and the `Tracker Triggered :
+MISSION` line carries the state at the trigger. `landed_state_test`
+(`colcon test`) pins the detector against the previous code, the definitions
+above and the simulator's noise; `landed_state_test --stats` prints the rates.
+
+### Bench check of the real-vehicle settings
+
+The real-vehicle settings have unit tests only. Before the first field launch,
+props off: power up (or zero) the FC on the floor, wait 15 s, then put the
+craft on a bench at least 1 m above that spot, so that `/fpv/altitude` reads
+about +1 m. Start the bridge, the interceptor and the tracker before arming,
+the interceptor with `launch.enable:=true`.
+
+1. Bridge start: `Landed-state detection: ... (height above the disarmed
+   reference); altitude EMA over 20 frame(s); vertical speed over a 0.30 s
+   window`, then `Landed state -> ON_GROUND`.
+2. Arm. No further `Landed state ->` line for at least 60 s at idle, and
+   `/mavros/extended_state` is 1 throughout. Note the idle peak-to-peak of
+   `/fpv/altitude` (the unit tests assumed 0.08 m of white noise).
+3. Trigger MISSION. The bridge line reads `landed ON_GROUND, baro height`
+   within ±0.1 m `above the disarmed reference` while `/fpv/altitude` still
+   reads about +1 m; the interceptor logs `Ground launch detected` and, with
+   the craft standing still, `Launch boost ended at ... at the timeout`.
+4. Fallback: relaunch the bridge while the FC is armed. Within 0.5 s:
+   `Landed state -> IN_AIR (baro height 1.0x m above the FC's baro zero ...)`.
+   A trigger reads `landed IN_AIR` and the interceptor logs `Landed state at
+   the trigger: IN_AIR`; disarming returns `ON_GROUND`.
+
+The bench cannot show landing detection (offline: `ON_GROUND` 1.2–1.5 s after
+touchdown), vibration in flight, or the in-air re-arm case above. For the
+first field launches: craft on the tray and the bridge running before arming,
+and count `Ground launch detected` per flight.
+
 ## Motor RPM feedback
 
 `/fpv/motor_rpm` publishes `std_msgs/msg/Float32MultiArray` at 100 Hz from the
@@ -982,9 +1075,8 @@ is not filtered or pressure-compensated.
 Pulses last 0.30 s and only the final 0.06 s is sampled, allowing the firmware's
 acceleration filter and command transport to settle. The maximum accepted
 inverse-model residual is 0.01 throttle; transient samples are not used.
-In SITL, landed-state detection uses a filtered height relative to the disarmed
-ground reference, while `/fpv/altitude` retains the original absolute FC
-barometric altitude. Hardware altitude behavior is unchanged.
+Landed-state detection is described under "Landed state"; `/fpv/altitude`
+retains the original absolute FC barometric altitude.
 
 Offline refitting (writes a standalone YAML with both compensations disabled):
 
