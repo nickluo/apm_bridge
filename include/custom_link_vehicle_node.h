@@ -178,6 +178,8 @@ namespace custom_link_bridge
 
         /// 按 link.control_rate 把最新控制量（含新鲜度判定）推给链路客户端。
         void pushControl();
+        /// 丢弃已缓存的控制量 (与 pushControl 的失效边沿同一套复位: 成形基点归零)。
+        void dropControlCommand();
         void updateGimbalMode();
 
         // ---- raw 通道油门成形 (EMA + 线性斜坡), 仅 pushControl 定时器触碰 ----
@@ -287,6 +289,9 @@ namespace custom_link_bridge
         std::atomic<double> tracking_hold_s{0.0};
         std::atomic_bool radar_tracking{false};
         std::atomic_bool in_mission{false};
+        // 飞控正在自己飞 (0x12 mode_flags 带 AUTOPILOT/GPS_RESCUE/FAILSAFE: 一键返航、飞行计划、
+        // 失效保护)。返航是飞行员要的,伴飞计算机没有任何理由在它之上再启动任务。
+        std::atomic_bool fc_autonomous{false};
         // 落地判定 (landed_state.h): 只在链路读取线程使用 (handleMedium 逐帧喂高度, publishState 按慢帧
         // 判定); 结论经 landed_state 交给其它线程。
         apm_bridge::LandedStateDetector landed_detector;

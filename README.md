@@ -437,6 +437,18 @@ terminated) requests MANUAL as well, so host authority is released even if no
 transitions as the explicit `~/offboard` topic below - entering a mission no
 longer requires the pilot's OFFBOARD aux switch.
 
+While the FC is flying itself - the 0x12 mode flags carry `AUTOPILOT`,
+`GPS_RESCUE` or `FAILSAFE` (one-key return, a flight plan, a failsafe) - the
+companion stays out of its way. The bridge withdraws its OFFBOARD request,
+drops the control command it had cached (whatever the guidance last asked
+for, possibly full thrust) and caches no new one until the FC is back on
+pilot modes; an RC trigger pulse is ignored and consumed, and a `MISSION`
+trigger frame is refused. A mission started during a return could not fly
+while the FC held the aircraft, but its control stream was live and took the
+aircraft at the moment the pilot cancelled the return.
+`gimbal_node_test.py::test_companion_steps_aside_while_fc_flies_itself`
+checks this against the real node.
+
 The RC trigger pulse is a `channel_trigger` channel (SITL default CH8/AUX4,
 zero-based index 7) held **above 1900 for more than 0.5 s**; it is one-shot per
 hold and re-arms when the channel drops below 1100. A pulse starts an idle

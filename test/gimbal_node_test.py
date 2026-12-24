@@ -265,6 +265,137 @@ FOCAL = 768.0 / math.tan(math.radians(36.0))
 CAMERA_ARGS = ["-p", "camera.width_px:=1536", "-p", "camera.height_px:=960", "-p", "camera.fov_deg:=72.0"]
 
 
+def test_companion_steps_aside_while_fc_flies_itself(tmp_path, monkeypatch):
+    """0x12 reports AUTOPILOT (one-key return / flight plan) while armed: the bridge starts no
+    mission over it (RC pulse and MISSION trigger alike), withdraws its OFFBOARD request,
+    drops the guidance command it had cached and caches no new one. Once the FC is back on
+    manual modes a pulse starts a mission as usual.
+
+    A mission begun during a return only became actuator output at the moment the FC handed
+    control back - the pilot cancelling the return found the aircraft handed to a guidance
+    that had been flying blind since the return started."""
+    monkeypatch.setenv("ROS_DOMAIN_ID", str(160 + os.getpid() % 60))
+    binary = Path(os.environ.get("APM_BRIDGE_TEST_BINARY",
+                  Path(__file__).resolve().parents[3] / "build/apm_bridge/custom_link_bridge_node"))
+    assert binary.is_file(), f"Build the bridge first: {binary}"
+    from cli_service_test import FakeFc
+    from quadrotor_msgs.msg import ControlCommand
+
+    AUTOPILOT, OFFBOARD = 1 << 12, 1 << 13
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+    server.settimeout(5)
+    context = Context()
+    rclpy.init(context=context)
+    node = Node("fc_autonomous_test", context=context)
+    executor = SingleThreadedExecutor(context=context)
+    executor.add_node(node)
+    triggers = []
+    node.create_subscription(Header, "/fpv/tracker_trigger",
+                             lambda m: triggers.append(m.frame_id), 10)
+    tracker_pub = node.create_publisher(Int8, "/fpv/tracker_state", 1)
+    mission_pub = node.create_publisher(Bool, "/fpv/mission_state", 1)
+    mission_frame_pub = node.create_publisher(Header, "/fpv/tracker_trigger", 10)
+    command_pub = node.create_publisher(ControlCommand, "/fpv/control_command_raw",
+                                        QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT))
+    process = connection = None
+    fc = FakeFc(None)
+    rc_trigger = 1000  # AUX4 idle level (the latch resets only below 1100)
+    mode_flags = OFFBOARD
+    guiding = True     # the guidance keeps publishing its (last) command, as it does until dismissed
+    mission = True     # ... and reports mission_state true until the DISMISS reaches it
+    log_path = tmp_path / "bridge.log"
+    try:
+        with log_path.open("w") as log:
+            process = subprocess.Popen([
+                str(binary), "--ros-args", "-p", "link.transport:=tcp",
+                "-p", f"link.tcp_port:={server.getsockname()[1]}",
+                "-p", "channel_trigger:=7",
+                # the launch file's remapping: the guidance publishes on /fpv
+                "-r", "~/control_command_raw:=/fpv/control_command_raw",
+            ], stdout=log, stderr=subprocess.STDOUT)
+            connection = server.accept()[0]
+            connection.setblocking(False)
+            fc.connection = connection
+
+            def pump(duration):
+                deadline = time.monotonic() + duration
+                while time.monotonic() < deadline:
+                    assert process.poll() is None, log_path.read_text()
+                    timestamp = round(time.monotonic() * 1e6) & 0xffffffff
+                    channels = [1000] * 16
+                    channels[7] = rc_trigger
+                    connection.sendall(encode(0x11, struct.pack(
+                        "<IIih16HB", timestamp, 101325, 200, 2000, *channels, 87)))
+                    connection.sendall(encode(0x12, struct.pack(
+                        "<IHihBBiiiHHIH", timestamp, 24000, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, mode_flags, 1)))
+                    tracker_pub.publish(Int8(data=2))   # locked throughout
+                    mission_pub.publish(Bool(data=mission))
+                    if guiding:
+                        command_pub.publish(ControlCommand(
+                            armed=True, control_mode=ControlCommand.BODY_RATES,
+                            collective_thrust=0.6))
+                    fc.pump()
+                    executor.spin_once(timeout_sec=.005)
+                    time.sleep(.005)
+
+            def wait_for(predicate):
+                deadline = time.monotonic() + 5
+                while not predicate():
+                    assert time.monotonic() < deadline, \
+                        f"triggers={triggers}\n{log_path.read_text()}"
+                    pump(.03)
+
+            wait_for(lambda: tracker_pub.get_subscription_count() > 0
+                     and mission_pub.get_subscription_count() > 0
+                     and command_pub.get_subscription_count() > 0)
+            # In OFFBOARD, the guidance's command (throttle 0.6, after the output ramp)
+            # is on the wire.
+            wait_for(lambda: any(c[4] >= 1590 for c in fc.controls))
+
+            # The pilot selects one-key return: OFFBOARD gives way to AUTOPILOT.
+            mode_flags = AUTOPILOT
+            wait_for(lambda: "DISMISS" in triggers)
+            mission = False   # the guidance has stopped: it reports mission_state false
+            fc.controls.clear()
+            pump(.6)
+            assert all(c[4] < 1500 for c in fc.controls), \
+                f"guidance throttle still streamed under the return: {[c[4] for c in fc.controls]}"
+            assert "FC is flying itself" in log_path.read_text()
+
+            # A trigger pulse while the FC flies itself starts nothing, and is consumed.
+            rc_trigger = 2000
+            pump(.9)
+            assert "MISSION" not in triggers, triggers
+            assert "Trigger pulse ignored: the FC is flying itself" in log_path.read_text()
+            # Nor does a MISSION trigger frame from anywhere else.
+            mission_frame_pub.publish(Header(frame_id="MISSION"))
+            pump(.3)
+            assert "MISSION refused: the FC is flying itself" in log_path.read_text()
+            assert "requesting custom-link OFFBOARD" not in log_path.read_text()
+            rc_trigger = 1000
+            pump(.3)
+
+            # The FC is back on its pilot's modes: a pulse starts a mission as before.
+            mode_flags = 0
+            guiding = False
+            pump(1.5)   # release the latch; the lock holdover needs no refresh
+            triggers.clear()
+            rc_trigger = 2000
+            wait_for(lambda: triggers == ["MISSION"])
+            assert "requesting custom-link OFFBOARD" in log_path.read_text()
+    finally:
+        shutdown(process)
+        if connection is not None:
+            connection.close()
+        server.close()
+        executor.shutdown()
+        node.destroy_node()
+        rclpy.shutdown(context=context)
+
+
 def target_box(pitch, yaw):
     """A Detection2D whose centre is the given line of sight (rad; camera FLU: pitch down, yaw left).
     The node derives the LOS from the box itself and the camera attitude it publishes on

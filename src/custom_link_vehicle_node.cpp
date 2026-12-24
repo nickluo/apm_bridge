@@ -481,6 +481,14 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
             }
             else if (msg->frame_id == "MISSION")
             {
+                if (fc_autonomous.load())
+                {
+                    // 飞控正在返航/飞计划: 不在其上启动任务。飞控此时不理会主机权威, 请求只会在
+                    // 飞行员取消返航的那一拍生效 —— 把一架正在返航的飞机交给一截盲飞的导引。
+                    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                                         "MISSION refused: the FC is flying itself (return/plan/failsafe)");
+                    return;
+                }
                 // 进入 MISSION 联动：请求飞控进入 OFFBOARD（modeReq=2，HOST_CONTROL
                 // 帧随控制流携带），拦截弹控制帧即刻获得权限，不再依赖 AUX2 开关。
                 if (client)
@@ -1144,6 +1152,30 @@ void CustomLinkVehicleNode::publishState(uint32_t mode_flags, bool is_armed)
         trigger_pub->publish(std::move(trigger));
     }
 
+    if (was_offboard && !offboard)
+    {
+        // OFFBOARD is gone: whatever the guidance last commanded (possibly full thrust at the
+        // moment the target was lost) must not sit in the cache, ready to be flown by whatever
+        // mode the FC drops into next or by a host-authority return.
+        dropControlCommand();
+    }
+
+    // The FC flying itself (one-key return, flight plan, failsafe) outranks anything the
+    // companion could start over it.
+    const bool autonomous = (mode_flags & (mode::AUTOPILOT | mode::GPS_RESCUE | mode::FAILSAFE)) != 0;
+    if (autonomous && !fc_autonomous.exchange(true))
+    {
+        RCLCPP_INFO(this->get_logger(),
+                    "FC is flying itself (AUTOPILOT/GPS_RESCUE/FAILSAFE): companion control withdrawn");
+        dropControlCommand();
+        if (client)
+            client->setOffboardRequest(false);
+    }
+    else if (!autonomous)
+    {
+        fc_autonomous.store(false);
+    }
+
     // 落地状态 (landed_state.h): 输入在 handleMedium 里逐帧准备, 这里按慢帧 (10 Hz) 判定一次。
     const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1205,6 +1237,15 @@ void CustomLinkVehicleNode::publishState(uint32_t mode_flags, bool is_armed)
 // ======================================================================
 // 控制
 // ======================================================================
+
+void CustomLinkVehicleNode::dropControlCommand()
+{
+    // 与 pushControl 的失效边沿同一套复位: 成形基点归零、旁路边沿清零。
+    std::lock_guard<std::mutex> lk(mtx_cmd);
+    cmd_valid = false;
+    throttle_shaper.reset(0.0);
+    shape_bypass_prev = false;
+}
 
 void CustomLinkVehicleNode::pushControl()
 {
@@ -1414,6 +1455,15 @@ void CustomLinkVehicleNode::ctrlCommandCallback(const quadrotor_msgs::msg::Contr
     if (command->armed == 0 || !armed.load())
         return;
 
+    // 飞控正在返航/飞计划: 导引还在发的指令不进缓存。飞控此刻不执行它们, 留在缓存里只会在
+    // 它交还控制权的那一拍被当成现行指令发出去。
+    if (fc_autonomous.load())
+    {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+            "Dropping control command: the FC is flying itself (return/plan/failsafe)");
+        return;
+    }
+
     // 非有限推力会经推力模型落成 NaN 油门, 客户端 uint16 编码时为未定义行为
     // (x86 上通常落到最低油门); 与 raw 回调一致, 整帧丢弃。
     if (!std::isfinite(command->collective_thrust))
@@ -1485,6 +1535,15 @@ void CustomLinkVehicleNode::ctrlCommandRawCallback(const quadrotor_msgs::msg::Co
 {
     if (command->armed == 0 || !armed.load())
         return;
+
+    // 飞控正在返航/飞计划: 导引还在发的指令不进缓存。飞控此刻不执行它们, 留在缓存里只会在
+    // 它交还控制权的那一拍被当成现行指令发出去。
+    if (fc_autonomous.load())
+    {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+            "Dropping control command: the FC is flying itself (return/plan/failsafe)");
+        return;
+    }
 
     // 与 ctrlCommandCallback 同一套 ATTITUDE -> 角度模式映射；区别仅在油门：
     // 本回调的 collective_thrust 已是归一化推力 0..1，直接透传。
@@ -1581,6 +1640,15 @@ void CustomLinkVehicleNode::rcTriggerUpdate(const uint16_t *channels, size_t cou
                 else if (in_mission.load())
                 {
                     msg->frame_id = "DISMISS";
+                }
+                else if (fc_autonomous.load())
+                {
+                    // 飞控正在返航/飞计划: 脉冲作废且消耗锁存 (通道回到低位后才能再触发)。
+                    // 拒绝后自动重试会让一个留在高位的触发开关在返航一结束、甚至落地解锁
+                    // 之后立刻补发一个 MISSION。
+                    RCLCPP_WARN(this->get_logger(),
+                        "Trigger pulse ignored: the FC is flying itself (return/plan/failsafe)");
+                    return;
                 }
                 else if (visionLockHoldover() || radar_tracking.load())
                 {
