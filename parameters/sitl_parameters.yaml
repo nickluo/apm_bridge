@@ -46,9 +46,10 @@ custom_link_bridge:
       pitch_travel_max: 110.0
       pitch_aim: 10.0 # AIM is -80 deg body-relative pitch (= -90 + pitch_aim, ROS FLU: up = -90 deg).
       # MISSION window: the camera's pitch relative to the body in FLU (continuous through the
-      # zenith) stays within [-90+min, -90+max] = [-110, -20] deg - the vehicle's numbers.
+      # zenith) stays within [-90+min, -90+max] = [-110, -45] deg - the vehicle's numbers. max pairs
+      # with the interceptor's controller.gimbal_window_min_deg (= 90 - max).
       pitch_mission_min: -20.0
-      pitch_mission_max: 70.0
+      pitch_mission_max: 45.0
       pitch_hold: 0.0 # HORIZON alone: positive nose-up, degrees. MISSION centers LOS at zero.
       # HORIZON is limited by the mechanical travel only (pitch_travel_min/max, joint domain):
       # the setpoint is clamped to what the pitch joint can reach for the current nose elevation

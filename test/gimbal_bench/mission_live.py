@@ -2,8 +2,8 @@
 """MISSION 模式真机云台验证: 真云台 + 真节点 + 假飞控(TCP) + 闭环 LOS 仿真 (节点直连云台串口)。
 
 立装 C20S (2026-12-14): 关节零位光轴朝天, AIM 停在机头上方 80°; MISSION 窗口是相机相对机身的
-FLU 俯仰 [-90+pitch_mission_min, -90+pitch_mission_max] (默认 -20/70 = 机头上方 20° 到过顶 20°),
-桥把它经安装换算到关节域 [-70°, 20°] 后门控。窗口边界没换算时 (2026-12-14 之前), AIM 关节 -10°
+FLU 俯仰 [-90+pitch_mission_min, -90+pitch_mission_max] (默认 -20/45 = 机头上方 45° 到过顶 20°),
+桥把它经安装换算到关节域 [-45°, 20°] 后门控。窗口边界没换算时 (2026-12-14 之前), AIM 关节 -10°
 落在未平移的窗口 [20°, 110°] 之外, 目标在光轴下方的修正全被置零 —— 本脚本的 P3 起会全部失败。
 
 场景 (水平机身):
@@ -83,7 +83,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument("--port", default="/dev/ttyUSB0", help="gimbal serial port")
     ap.add_argument("--binary", default=BINARY, help="custom_link_bridge_node to run")
-    ap.add_argument("--targets", type=float, nargs="+", default=[88.0, 75.0, 60.0, 45.0, 60.0],
+    ap.add_argument("--targets", type=float, nargs="+", default=[88.0, 75.0, 60.0, 48.0, 60.0],
                     help="world target elevations (deg) for the MISSION phases, in order; keep each "
                          "step within the vertical field of view (about 24 deg)")
     ap.add_argument("--set", action="append", default=[], metavar="NAME:=VALUE",

@@ -25,13 +25,13 @@
 
 真云台 + 真节点（节点直连云台串口）+ 假飞控(TCP) + 闭环 LOS 仿真（订阅 /fpv/gimbal 按固定世界目标
 计算 LOS，框出图像即不发）。按**立装** C20S 设计（2026-12-14）：AIM 停在机头上方 80°，MISSION 窗口
-`[-90+pitch_mission_min, -90+pitch_mission_max]`（默认 −20/70 = 机头上方 20° 到过顶 20°，经安装换算
-到关节域 [−70°, 20°]）。场景：AIM 基线 → 进 MISSION → 目标在 AIM 线上方 → 目标逐级下移（每级
+`[-90+pitch_mission_min, -90+pitch_mission_max]`（默认 −20/45 = 机头上方 45° 到过顶 20°，经安装换算
+到关节域 [−45°, 20°]）。场景：AIM 基线 → 进 MISSION → 目标在 AIM 线上方 → 目标逐级下移（每级
 ≤ 15°、始终在视场内，每一级都要收敛）→ LOS 停发保持 → 退 MISSION 回 AIM → 解除武装。
 
 ```
 ROS_DOMAIN_ID=<id> python3 mission_live.py                       # 云台在 /dev/ttyUSB0
-ROS_DOMAIN_ID=<id> python3 mission_live.py --port /dev/ttyUSB1 --targets 88 75 60 45 60
+ROS_DOMAIN_ID=<id> python3 mission_live.py --port /dev/ttyUSB1 --targets 88 75 60 48 60
 ROS_DOMAIN_ID=<id> python3 mission_live.py --binary /path/to/custom_link_bridge_node --set gimbal.pitch_mission_max:=0.0
 ```
 

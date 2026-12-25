@@ -46,13 +46,13 @@ def aim_joint(gimbal):
 
 
 def test_vehicle_window_is_the_front_sector_in_the_joint_domain():
-    """-20/70 is the camera's pitch relative to the body from 20 deg above the nose (max 70) to
-    20 deg past the zenith (min -20); on the upright mount that is joint [-70, 20], and the AIM
+    """-20/45 is the camera's pitch relative to the body from 45 deg above the nose (max 45) to
+    20 deg past the zenith (min -20); on the upright mount that is joint [-45, 20], and the AIM
     joint (-10: 80 deg above the nose) lies inside it."""
     gimbal = gimbal_of(VEHICLE)
-    assert gimbal["pitch_mission_min"] == -20.0 and gimbal["pitch_mission_max"] == 70.0
+    assert gimbal["pitch_mission_min"] == -20.0 and gimbal["pitch_mission_max"] == 45.0
     assert boresight_at_zero(gimbal) == math.degrees(math.atan2(1.0, 0.0))            # camera up at joint zero
-    assert joint_window(gimbal) == (-70.0, 20.0)
+    assert joint_window(gimbal) == (-45.0, 20.0)
     assert aim_joint(gimbal) == -10.0
     lower, upper = joint_window(gimbal)
     assert lower < aim_joint(gimbal) < upper

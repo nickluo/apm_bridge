@@ -247,7 +247,7 @@ window below) uses the **ROS FLU relative-pitch convention**: rotating the body
   continuous through the zenith). The bridge converts the two bounds into pitch
   joint angles through `gimbal.mount_rotation` and intersects them with
   mechanical travel: identity gives `[90-max, 90-min]`, the upright mount gives
-  the same range shifted by -90 deg (`-20/70` -> joint `[-70, 20]`). The bound
+  the same range shifted by -90 deg (`-20/45` -> joint `[-45, 20]`). The bound
   is a one-sided rate gate on a world-holding gimbal in both backends: it only
   zeroes commands that would leave the window, so the camera holds its line of
   sight and still follows a target that moves toward the inside, but it cannot

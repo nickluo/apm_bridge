@@ -183,10 +183,11 @@ custom_link_bridge:
       # 跟踪中, **相机相对机身的 FLU 俯仰** (绕机身 Y 轴, 过天顶连续) 限制在
       # [-90+pitch_mission_min, -90+pitch_mission_max] 内, 超界只拦朝外方向 (允许回界;
       # 是相机指向的约束, 不随安装方式改变含义)。桥把两条边界经 mount 换算到关节域后
-      # 门控: 立装下光轴高出机头的仰角 = 关节角 + 90°, 所以 min=-20/max=70 对应关节
-      # [-70°, 20°] (机头上方 20° 到过顶 20°)。默认不设 = 机械行程全范围; 须与机械行程相交。
+      # 门控: 立装下光轴高出机头的仰角 = 关节角 + 90°, 所以 min=-20/max=45 对应关节
+      # [-45°, 20°] (机头上方 45° 到过顶 20°)。默认不设 = 机械行程全范围; 须与机械行程相交。
+      # max 须与拦截器的 controller.gimbal_window_min_deg (= 90 - max) 成对修改。
       pitch_mission_min: -20.0
-      pitch_mission_max: 70.0
+      pitch_mission_max: 45.0
       # pitch_roll_speed_scale: 12.0
       # yaw_speed_scale: 10.0
       # ---- C-20S HORIZON 单轴俯仰逻辑 ----
