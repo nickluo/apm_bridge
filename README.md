@@ -520,7 +520,7 @@ columns of its trajectory log. This node does not.
 ### Camera intrinsics
 
 The same parameters and rules as drone_interceptor
-(`InterceptorNodeRelativeIMMUKF::resolve_camera_intrinsics`; the port is
+(`InterceptorNode::resolve_camera_intrinsics`; the port is
 `include/camera_intrinsics.h`, pinned to the same values and error texts by
 `camera_intrinsics_test`):
 

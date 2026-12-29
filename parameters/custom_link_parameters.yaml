@@ -108,7 +108,7 @@ custom_link_bridge:
       vertical_speed_window: 0.3 # s, 垂直速度的差分窗口; 0 = 相邻两帧差分 (2026-12-08 之前)
 
     # 相机内参 —— 跟踪器测量目标框所用的图像。参数与规则和 drone_interceptor 完全一致
-    # (config/relative_imm_ukf_params.yaml 的 camera 段), 两处请保持相同。
+    # (config/interceptor_params.yaml 的 camera 段), 两处请保持相同。
     # MISSION 云台环用框中心的像素坐标推目标视线, 需要焦距和主点。
     # 内参来源 —— 必须且只能有一个有效, 否则节点拒绝启动:
     #   fov_deg:     水平视场角 (0,180): fx = fy = (width_px/2) / tan(fov/2), 主点在图像中心。

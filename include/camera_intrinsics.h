@@ -11,7 +11,7 @@ namespace apm_bridge
     // Camera intrinsics of the images the tracker measures its boxes in. The target line of sight
     // is derived from a box centre in pixels (target_los.h), so it needs the focal length and the
     // principal point. These are drone_interceptor's parameters and rules, unchanged
-    // (InterceptorNodeRelativeIMMUKF::resolve_camera_intrinsics): both nodes are configured the
+    // (InterceptorNode::resolve_camera_intrinsics): both nodes are configured the
     // same way and refuse the same mistakes.
     //   camera.width_px, camera.height_px   image size in px; both must be positive
     //   camera.fov_deg       horizontal field of view in degrees, in (0, 180):
