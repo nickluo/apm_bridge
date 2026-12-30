@@ -18,6 +18,7 @@ namespace custom_link_bridge
         void updateVehicleState(const sensor_msgs::msg::Imu &imu, double gravity) override;
         void setMode(apm_bridge::GimbalMode mode) override;
         void updateTargetLos(const apm_bridge::TargetLos &target) override;
+        void updateRateCommand(const apm_bridge::GimbalRateCommand &command) override;
 
     private:
         class Impl;

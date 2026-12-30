@@ -47,7 +47,7 @@ custom_link_bridge:
       pitch_aim: 10.0 # AIM is -80 deg body-relative pitch (= -90 + pitch_aim, ROS FLU: up = -90 deg).
       # MISSION window: the camera's pitch relative to the body in FLU (continuous through the
       # zenith) stays within [-90+min, -90+max] = [-110, -45] deg - the vehicle's numbers. max pairs
-      # with the interceptor's controller.gimbal_window_min_deg (= 90 - max).
+      # with the interceptor's gimbal.gimbal_window_min_deg (= 90 - max).
       pitch_mission_min: -20.0
       pitch_mission_max: 45.0
       pitch_hold: 0.0 # HORIZON alone: positive nose-up, degrees. MISSION centers LOS at zero.
@@ -70,6 +70,12 @@ custom_link_bridge:
       # subscribes to /fpv/target_los): the box is read with the /fpv/gimbal sample nearest to its
       # stamp, as on the vehicle, with the intrinsics under `camera` below.
       los_rate_tau: 0.12 # seconds; low-pass on the LOS rates (the trackers' los.rate_filter_tau)
+      # Where the MISSION gimbal rates come from: with this true the joint rates (camera FLU, rad/s)
+      # that the guidance node (drone_interceptor) publishes on /fpv/gimbal_command are executed while they
+      # are valid and younger than command_timeout; otherwise this node's own LOS law runs (also with
+      # this false).
+      mission_command_from_interceptor: true
+      command_timeout: 0.1 # seconds; an older command is not executed.
       roll_hold_enter: 75.0
       roll_hold_exit: 70.0
 

@@ -199,15 +199,18 @@ test.
 
 ### AIM / MISSION / HORIZON
 
-`CustomLinkVehicleNode` is the only camera controller and `/fpv/gimbal` publisher.
-Do not run the former Tracker camera-control worker alongside it. The current
-mode is published on `/fpv/gimbal_mode` (`std_msgs/msg/String`, transient-local).
+`CustomLinkVehicleNode` is the only process that talks to the gimbal and the only
+`/fpv/gimbal` publisher. Do not run the former Tracker camera-control worker alongside
+it. Since 2026-12-29 the MISSION rates can come from drone_interceptor: that node
+publishes `quadrotor_msgs/msg/GimbalCommand` on `/fpv/gimbal_command` and this node
+executes it (see "MISSION command from drone_interceptor" below). The current mode is
+published on `/fpv/gimbal_mode` (`std_msgs/msg/String`, transient-local).
 
 | Mode | Selection | Actuated camera behavior |
 | --- | --- | --- |
 | HOMING | First connection of the serial gimbal when `gimbal.home_on_connect` is true (default) | FPV + angle 0 (encoder zero = mechanical zero, bench-verified `mtr = -op`) with `fl_sens=15`; all axes are driven to encoder zero before any mode control runs. Ends when every present axis is within `gimbal.home_tolerance_deg` of zero or after `gimbal.home_timeout_s` (warning, mode control resumes). Once per node lifetime. |
 | AIM | Disarmed/startup, manual aiming before a mission, or a new tracker `ON` | Serial C20S: vendor command 4, LOCK + real rate (position P plus body-pitch-rate feed-forward, gimbal-IMU pitch domain; FPV mode is no longer used); AirSim: explicit joint angles. Camera +X aims toward body ROS FLU +Z (up), offset by `pitch_aim` (body-relative pitch `-90 + pitch_aim`, up = -90 deg), within joint limits. |
-| MISSION | `/fpv/mission_state=true` and FC OFFBOARD authorized | Center LOS pitch/yaw at zero using external feedback + compensated rate feedforward; command 4, LOCK + REAL_SPEED, with mechanical limits. |
+| MISSION | `/fpv/mission_state=true` and FC OFFBOARD authorized | Center LOS pitch/yaw at zero using external feedback + compensated rate feedforward; command 4, LOCK + REAL_SPEED, with mechanical limits. While a valid `/fpv/gimbal_command` is fresh and `gimbal.mission_command_from_interceptor` is true, its rates are executed instead of the node's own LOS law (same limits, window gate and protection). |
 | HORIZON | Mission exit, tracker `OFF`, API manual request, or pilot takeover while airborne | Keep heading aligned with the body and pitch at `pitch_hold` above horizontal. Stabilize roll on models that have a roll motor. |
 
 Startup order for the serial gimbal is **connect → HOMING (mechanical zero) → AIM**
@@ -228,6 +231,79 @@ Losing a target **does not leave MISSION**: pitch/yaw tracking decelerates to
 zero and holds the current stabilized orientation. Missing/invalid/stale LOS is
 logged. Real hardware also stops MISSION rates and suppresses camera pose
 publication after 200 ms without valid gimbal feedback.
+
+### MISSION command from drone_interceptor (2026-12-29)
+
+In MISSION the guidance node can own the gimbal law and this node only executes it.
+`drone_interceptor` publishes `quadrotor_msgs/msg/GimbalCommand` on
+`/fpv/gimbal_command` at its control rate: a header stamp, `valid`, and `rate` in
+rad/s about the camera FLU axes in the world (x roll right, y pitch down, z yaw
+left), on top of the executor's own stabilisation against the body's rotation (the
+vendor gimbal's lock; the simulator's world-held orientation). The pitch-only C20S
+executes the y rate alone; the other axes read 0. While the command is fresh it is
+the whole law: on a model with a roll or a yaw axis (C40D, C200T) the own law's
+roll levelling and yaw line-of-sight tracking do not run, and a rate the message
+leaves at 0 on a present axis is a commanded 0. The interceptor fills the pitch
+rate alone, so the command is for the pitch-only C20S; do not turn its switch on
+for a multi-axis model until the node commands every axis.
+
+| Parameter | Code default | Meaning |
+| --- | --- | --- |
+| `gimbal.mission_command_from_interceptor` | false | true: MISSION executes the command while it is valid and younger than `gimbal.command_timeout`; otherwise (and with this false) MISSION runs the node's own LOS law. Both profile files carry true. |
+| `gimbal.command_timeout` | 0.1 | Seconds since the command's own stamp; an older one is not executed. |
+
+What the executor does with a command: absent axes zero; the per-axis limit
+`gimbal.tracking_max_rate` with the axis ratios kept; the slew limit
+`gimbal.tracking_max_accel`; no low-pass (the smoothing is the command author's).
+Everything downstream of the law is the same for both sources: the C20S
+roll-protection band, the 200 ms no-feedback stop, the one-sided MISSION window
+gate, mechanical travel and the rate clamp. A mode change or a protection stop
+zeroes the rate state but keeps the command, so it is re-applied, slewed from
+zero, while it is still fresh. The external rates and the node's own law share
+that rate state, so a change between the two is continuous. With the command
+invalid, stale or absent the node's own LOS law runs at once (with a stale box it
+decelerates to the hold described above). A message with a non-finite rate or a stamp ahead of the clock is rejected with a
+throttled warning and leaves the previous command in force; a stamp of negative seconds (which
+`rclcpp::Time` refuses with a `std::runtime_error`) is refused before that, the same way; the
+rejection never reaches the executor's exception path on the node's single thread. The
+target box stream (`/fpv/target_bbox`) takes the same refusal for a negative stamp: before it,
+such a box ended the node with the FC link.
+The transition is logged once each way, and the way back names its reason - decided under the
+same lock as the step that ran the law (`stepMissionLaw`), never read back after it:
+`MISSION gimbal: executing the guidance node's rate command` /
+`MISSION gimbal: the guidance node's rate command is invalid (valid = false); own LOS law` (a
+command message arrived within `gimbal.command_timeout` and says `valid = false`) /
+`MISSION gimbal: no fresh rate command from the guidance node; own LOS law` (no message arrived
+within the timeout, or the one that did was already older than it by its own stamp). A mode
+change makes the next MISSION step that executes the command log again; a MISSION entered on
+the own law logs nothing of the two. In the simulator a step inside the roll-protection
+band runs neither law and logs nothing of the two - it logs `MISSION gimbal:
+single-axis roll protection; the camera is held` - so a protection hold is not read
+as a command dropout.
+
+The bridge derives the target LOS from `/fpv/target_bbox` in every configuration:
+the own law is the fallback, and it is the only law before the interceptor
+publishes. The interceptor's own switch (`gimbal.command_enable` in drone_interceptor)
+has been on in its main profile since 2026-12-30 (the user's decision; that profile is
+the vehicle's), so a bridge of this version executes the command in MISSION by default
+while the bench items below are still open for the vehicle; with a bridge
+older than this command, or with `gimbal.mission_command_from_interceptor` false,
+the interceptor warns once that nobody subscribes. Never put a forwarding relay
+between this node and the gimbal.
+
+Bench (2026-12-29, C20S fw38 on `/dev/ttyUSB0`, this node with the vehicle profile,
+a fake FC, `test/gimbal_bench/mission_live.py --command-law 1.5`, the harness
+acting as the guidance node): the 88/75/60/48/60 deg ladder converges within
+0.03 deg of each target through the command path; a NaN rate, a stamp 1 s ahead
+and a stamp of negative seconds are rejected (one line each) and the node stays on
+target; with the stream withdrawn the node falls back and holds within 0.03 deg;
+the MISSION window gate stops the camera at the mission's lower bound and lets it
+back in. Rate steps through the same path: 50-100 ms to half the commanded rate; the three steps of
+0.4-0.8 s travel 88-101 % of the commanded distance while the command lasts and 95-124 % once
+the 1.5-5.4 deg of overrun after the stop is counted. Not measured: the vendor lock's
+residual under base rotation (needs a hand on the base; at rest it held 60 deg
+within 0.09 deg for 5 min), which decides the interceptor's
+`gimbal.body_feedforward`.
 
 For **both actuated backends**, `gimbal.pitch_hold` stays **positive nose-up**
 (degrees above horizontal, HORIZON only). `gimbal.pitch_aim` (and the MISSION
@@ -318,6 +394,8 @@ MISSION parameters (same YAML keys on both backends):
 | `gimbal.tracking_rate_feedforward` | 1.0 | Gain on ego-compensated LOS angular-rate feedforward (the value the vehicle and, since 2026-12-14, the simulator fly); 0 = angle feedback only |
 | `gimbal.los_timeout` | 0.3 | Maximum LOS sample age, including transport delay, seconds |
 | `gimbal.los_rate_tau` | 0.12 | Low-pass on the LOS rates, seconds (the trackers' `los.rate_filter_tau`) |
+| `gimbal.mission_command_from_interceptor` | false | true: MISSION executes `quadrotor_msgs/msg/GimbalCommand` on `/fpv/gimbal_command` while valid and fresh, instead of the LOS law above. See "MISSION command from drone_interceptor". |
+| `gimbal.command_timeout` | 0.1 | Maximum age of that command, measured from its own stamp, seconds |
 | `camera.width_px`, `camera.height_px` | 640, 480 | Size in px of the images the tracker measures its boxes in. drone_interceptor's parameters, see "Camera intrinsics" |
 
 The shared controller converts the spherical LOS derivatives through the
@@ -339,10 +417,12 @@ AIM and HORIZON are **targets**, not instantaneous camera poses. AirSim now
 integrates a shared joint-angle trajectory using `tracking_max_rate` (deg/s)
 and `tracking_max_accel` (deg/s²), with braking before reaching an angle target.
 The trajectory state/velocity is retained across simulated AIM/HORIZON changes;
-MISSION continues using the existing bounded LOS controller and world-attitude
-stabilization directly, then updates the trajectory state for the next angle
-mode. Applying a second joint servo to MISSION would delay vehicle-motion
-compensation and can lose visual lock during launch. Joint limits and roll-protection stops take priority over acceleration
+MISSION continues using a bounded rate law on the world-attitude
+stabilization directly (the node's own LOS controller, or the guidance node's
+command - a rate on top of the same stabilization, not a second servo), then
+updates the trajectory state for the next angle mode. Applying a second joint
+servo to MISSION would delay vehicle-motion compensation and can lose visual lock
+during launch. Joint limits and roll-protection stops take priority over acceleration
 continuity. Yaw wrap is handled along the shortest path when yaw limits are
 disabled. Startup/reconnect seeds the trajectory from measured encoder angles.
 
@@ -540,7 +620,8 @@ a warning; there is no lens-distortion model. What was resolved is logged once:
 
 One difference from drone_interceptor: the bridge needs the intrinsics only for a
 gimbal that tracks a target (serial gimbal, or the AirSim gimbal when
-`airsim.gimbal_enabled` is true), because only the MISSION loop reads the box. With
+`airsim.gimbal_enabled` is true), because only the MISSION LOS law reads the box
+(that law is the fallback behind the guidance node's gimbal command). With
 a fixed-pitch strapdown camera or no gimbal at all the parameters are declared but
 not required.
 
@@ -736,6 +817,23 @@ response (`cli.timeout_s`, default 3 s), so a slow or timing-out call never
 stalls control/telemetry callbacks. Requests are serialized (the firmware
 keeps one in-flight response stream, last request wins); more than 8 queued
 requests get an immediate `busy` reply.
+
+On SIGINT the node stops the link's CLI before it wakes and joins that worker
+thread (`Client::stopCli()`): a request in flight - the `motor_idle` read sent
+when the link comes up, a `/fpv/cli` call the worker is waiting on, the
+connect-time bind - fails at once with `client stopping` instead of holding the
+exit for the rest of its timeout, requests still waiting in the queue are
+answered `node shutting down`, and a request issued after the stop does not go on
+the wire. Before 2026-12-30 the destructor joined the worker first, so a bridge
+killed while a request was in flight stayed alive until that request timed out (up
+to `cli.timeout_s`, 3 s by default); with the FC silent the read is in flight for
+3 of every 8 s. The other waits at exit are the link's own and short (the
+reader's read and the sender's period, tens of milliseconds; up to about 0.5 s
+longer while the link is down and the reader waits between reconnect attempts).
+Tests: `cli_exit_test` (the real node against a fake FC that never answers one
+request; the exit must come well within 2.5 s of SIGINT - 0.16 s measured - for
+the link-up read, a `/fpv/cli` call and the bind) and `custom_link_cli_stop_test`
+(the client on an in-process transport).
 
 Normal collective thrust is mass-normalized acceleration (m/s2); raw collective
 is BF normalized throttle. Arming, OFFBOARD, watchdog, pilot takeover and

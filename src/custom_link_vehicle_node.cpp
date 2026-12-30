@@ -341,7 +341,9 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
     mission_gimbal_on_ground = this->declare_parameter<bool>("gimbal.mission_on_ground", false);
     gimbal = apm_bridge::createGimbal(*this, [this, publisher = gimbal_imu_pub](auto msg) {
         // Keep every camera attitude this node publishes: a tracker box is read with the sample
-        // nearest to its stamp, as the vehicle tracker reads the stream.
+        // nearest to its stamp, as the vehicle tracker reads the stream. (The stream is this
+        // node's own, stamped on its own clock: the negative-stamp guard the received streams
+        // carry is not needed here.)
         const int64_t stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
         const auto &q = msg->orientation;
         if (stamp > 0 && !(q.w == 0.0 && q.x == 0.0 && q.y == 0.0 && q.z == 0.0)) {
@@ -400,6 +402,13 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
             if (!target_los_estimator)
                 return;   // no gimbal that tracks a target
             apm_bridge::TargetLos target;
+            // a negative stamp would throw out of this callback and end the node (with the FC
+            // link): the box is dropped with a line, as the gimbal command's is
+            if (msg->header.stamp.sec < 0) {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                                     "Ignoring a target box with a negative timestamp");
+                return;
+            }
             const int64_t stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
             const int64_t now = this->now().nanoseconds();
             if (now < last_los_clock)
@@ -465,6 +474,41 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
                                      "Rejecting target box: stale timestamp, or line of sight outside the forward hemisphere");
             gimbal->updateTargetLos(target);
         });
+    // MISSION 的云台速率指令来自导引节点 (drone_interceptor): 有效且未过期时后端执行它 (取代上面
+    // 由框导出的 LOS 律), 否则回到自己的律。指令的年龄按它自己的时间戳算, 与框同一种做法
+    // (戳超前于时钟的拒收)。回调只做校验和转交, 云台工作线程消费。
+    if (gimbal && gimbal->acceptsRateCommand() && this->has_parameter("gimbal.mission_command_from_interceptor") &&
+        this->get_parameter("gimbal.mission_command_from_interceptor").as_bool())
+    {
+        gimbal_command_sub = this->create_subscription<quadrotor_msgs::msg::GimbalCommand>(
+            "/fpv/gimbal_command",
+            rclcpp::QoS(rclcpp::KeepLast(1)).best_effort(),
+            [this](const quadrotor_msgs::msg::GimbalCommand::SharedPtr msg) {
+                // Everything that reads the message is inside the try: a stamp rclcpp::Time
+                // refuses (a negative time) throws std::runtime_error, not invalid_argument, and
+                // out of a subscription that would end the node - the serial and the FC link with
+                // it (the final review of 2026-12-29 found it outside the catch).
+                try
+                {
+                    if (msg->header.stamp.sec < 0)
+                        throw std::invalid_argument("Negative timestamp");
+                    const int64_t now = this->now().nanoseconds();
+                    apm_bridge::GimbalRateCommand command;
+                    command.valid = msg->valid;
+                    command.rate = {msg->rate.x, msg->rate.y, msg->rate.z};
+                    command.age = (now - rclcpp::Time(msg->header.stamp).nanoseconds()) * 1e-9;
+                    gimbal->updateRateCommand(command);
+                }
+                catch (const std::exception &error)
+                {
+                    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                                         "Rejecting gimbal rate command: %s", error.what());
+                }
+            });
+        RCLCPP_INFO(this->get_logger(),
+                    "MISSION gimbal: the guidance node's rate command on %s is executed while fresh (own LOS law otherwise)",
+                    "/fpv/gimbal_command");
+    }
     gimbal_trigger_sub = this->create_subscription<std_msgs::msg::Header>(
         "/fpv/tracker_trigger", 10, [this](const std_msgs::msg::Header::SharedPtr msg) {
             if (msg->frame_id == "ON")
@@ -734,6 +778,12 @@ CustomLinkVehicleNode::~CustomLinkVehicleNode()
         std::lock_guard<std::mutex> lk(cli_job_mtx);
         cli_worker_running = false;
     }
+    // 在途的 CLI 请求（motor_idle 读取、正在执行的 /fpv/cli 请求、接收机配对）在 cliCommand 里等飞控的
+    // 回包：先让链路把它以 "client stopping" 失败，工作线程才从等待里回来，下面的 join 不必等到那个
+    // 请求超时（真机默认 cli.timeout_s 3 s：退出那一刻恰有请求在途的桥要多活到它超时，至多 3 s）。
+    // 停在唤醒工作线程之前：被唤醒的线程再进 cliCommand 时直接拿到 "client stopping"，不再往线上写请求。
+    if (client)
+        client->stopCli();
     cli_job_cv.notify_all();
     if (cli_worker.joinable())
         cli_worker.join();
@@ -1762,10 +1812,14 @@ void CustomLinkVehicleNode::maybeStartRxBind()
     const auto result = client->cliCommand(custom_link::protocol::CLI_CMD_BIND_RX, "", cli_timeout);
     if (result.ok && result.status == custom_link::protocol::CLI_STATUS_OK)
         RCLCPP_INFO(this->get_logger(), "RX bind started on connect (bind_rx): %s", result.text.c_str());
-    else if (result.ok)
-        RCLCPP_WARN(this->get_logger(), "RX bind on connect rejected by FC: %s", result.text.c_str());
-    else
-        RCLCPP_WARN(this->get_logger(), "RX bind on connect failed: %s", result.error.c_str());
+    else if (cli_worker_running.load())
+    {
+        // 关停时链路中止了这次配对（"client stopping"）：不是配对失败，不告警
+        if (result.ok)
+            RCLCPP_WARN(this->get_logger(), "RX bind on connect rejected by FC: %s", result.text.c_str());
+        else
+            RCLCPP_WARN(this->get_logger(), "RX bind on connect failed: %s", result.error.c_str());
+    }
 }
 
 void CustomLinkVehicleNode::scheduleIdleQuery(std::chrono::steady_clock::time_point due)
@@ -1786,9 +1840,11 @@ bool CustomLinkVehicleNode::queryMotorIdle()
                             : std::numeric_limits<double>::quiet_NaN();
     if (!std::isfinite(idle))
     {
-        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 10000,
-                             "Reading FC motor_idle via CLI failed (%s); force commands stay rejected, retrying",
-                             result.ok ? result.text.c_str() : result.error.c_str());
+        // 关停时链路中止了这次读取（"client stopping"）：不是读取失败，不告警
+        if (cli_worker_running.load())
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 10000,
+                                 "Reading FC motor_idle via CLI failed (%s); force commands stay rejected, retrying",
+                                 result.ok ? result.text.c_str() : result.error.c_str());
         return false;
     }
     double inverse_error = -1.0;

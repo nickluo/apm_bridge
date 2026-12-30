@@ -24,9 +24,15 @@ namespace apm_bridge
         virtual void updateVehicleState(const sensor_msgs::msg::Imu &imu, double gravity) = 0;
         virtual void setMode(GimbalMode mode) = 0;
         virtual void updateTargetLos(const TargetLos &target) = 0;
+        // The guidance node's MISSION joint rates (camera FLU, rad/s), executed by the backend in
+        // place of its own tracking law while the command is valid and fresh.
+        virtual void updateRateCommand(const GimbalRateCommand &) {}
         // Whether updateTargetLos is consumed, i.e. the gimbal closes a loop on a target line of
         // sight. A fixed mount does not: it needs neither a target nor camera intrinsics.
         virtual bool tracksTargetLos() const { return true; }
+        // Whether updateRateCommand is consumed: a gimbal that tracks a target LOS executes the
+        // guidance node's command in MISSION; a fixed mount has nothing to move.
+        virtual bool acceptsRateCommand() const { return tracksTargetLos(); }
         // 启动回中 (机械零点) 是否已完成。默认 true: 无回中语义的后端 (捷联相机/
         // AirSim) 始终视为就绪; 串口云台在 home_on_connect 首次连接回中完成前返回
         // false, 期间驱动以 FPV+角度回零接管, 不接受模式控制律。

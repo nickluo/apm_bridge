@@ -87,3 +87,11 @@ def test_simulator_flies_the_vehicles_tracking_loop():
     assert simulator["tracking_rate_feedforward"] == vehicle["tracking_rate_feedforward"] == 1.0
     assert (simulator["tracking_max_rate"], simulator["tracking_max_accel"],
             simulator["tracking_rate_feedforward"]) == (600.0, 900.0, 1.0)
+    # The MISSION rate command the guidance node (drone_interceptor) publishes on
+    # /fpv/gimbal_command: both profiles take it (the C++ default is off), with the same freshness
+    # window (gimbal.command_timeout, s) - a joint rate means the same thing in simulation and on
+    # the vehicle.
+    for key in ("mission_command_from_interceptor", "command_timeout"):
+        assert simulator[key] == vehicle[key], key
+    assert vehicle["mission_command_from_interceptor"] is True
+    assert vehicle["command_timeout"] == 0.1

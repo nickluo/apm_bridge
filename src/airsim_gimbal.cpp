@@ -141,6 +141,7 @@ namespace custom_link_bridge
                     -90.0 + cfg_.pitch_aim_deg, -aim_target_degrees_[1]);
         }
         void updateTargetLos(const apm_bridge::TargetLos &target) { tracking_.update(target); }
+        void updateRateCommand(const apm_bridge::GimbalRateCommand &command) { tracking_.updateRateCommand(command); }
 
     private:
         double missionBank(const tf2::Quaternion &body, const tf2::Quaternion &camera)
@@ -248,6 +249,7 @@ namespace custom_link_bridge
                         mission_world.reset();
                         previous_mode = mode;
                         roll_hold_active_ = false;
+                        external_command_active_ = false;   // a new mode logs the first step that executes the command
                     }
                     // MISSION 的滚转轴随动 (多轴机型) 用图像左相对水平左的坡角 (既有实现;
                     // 真机喂的是 -cam_angle[0], 载机带俯仰时两者不同, 本次未动)。
@@ -277,14 +279,33 @@ namespace custom_link_bridge
                     {
                         if (!mission_world)
                             mission_world = enu;
+                        // 导引节点 (drone_interceptor) 的速率指令有效且未过期时执行它, 否则用本
+                        // 控制器自己的 LOS 律 (回退); 之后的世界姿态积分、窗口门与行程钳制对两者
+                        // 一视同仁。与串口后端 updateMissionControl 同一语义。
                         std::array<double, 3> rates{};
-                        if (dt > 0 && !protection)
-                            rates = tracking_.step(cfg_.roll.present ? -bank : 0.0, dt,
-                                apm_bridge::GimbalTrackingController::Clock::now(),
-                                {cfg_.roll.present, cfg_.pitch.present, cfg_.yaw.present});
+                        const std::array<bool, 3> axes_present = {cfg_.roll.present, cfg_.pitch.present, cfg_.yaw.present};
+                        using MissionLaw = apm_bridge::GimbalTrackingController::MissionLaw;
+                        MissionLaw law = MissionLaw::OwnStale;
+                        // 单轴滚转保护带内 (或 dt 为 0 的一拍) 两条律都不跑: 相机保持, 见下方的保护分支
+                        const bool law_ran = dt > 0 && !protection;
+                        if (law_ran)
+                            law = tracking_.stepMissionLaw(rates, cfg_.roll.present ? -bank : 0.0, dt,
+                                apm_bridge::GimbalTrackingController::Clock::now(), axes_present);
                         else
                             tracking_.reset();
-                        if (!tracking_.fresh())
+                        const bool external = law == MissionLaw::External;
+                        // 只在有一拍真的跑了律时记切换; 回到自己律的原因也写出来: 导引节点声明无效的
+                        // 指令, 还是没有新鲜的指令 (断流或超过 command_timeout)。
+                        if (law_ran && external != external_command_active_)
+                        {
+                            external_command_active_ = external;
+                            RCLCPP_INFO(node_.get_logger(), external
+                                ? "MISSION gimbal: executing the guidance node's rate command"
+                                : law == MissionLaw::OwnInvalid
+                                    ? "MISSION gimbal: the guidance node's rate command is invalid (valid = false); own LOS law"
+                                    : "MISSION gimbal: no fresh rate command from the guidance node; own LOS law");
+                        }
+                        if (!external && !tracking_.fresh())
                             RCLCPP_WARN_THROTTLE(node_.get_logger(), *node_.get_clock(), 2000,
                                 "MISSION gimbal: target LOS missing/stale; decelerating to locked hold");
                         const tf2::Vector3 omega(cfg_.roll.present ? rates[0] : 0.0,
@@ -306,6 +327,9 @@ namespace custom_link_bridge
                     {
                         trajectory.reset(measured_joints);
                         relative = body.inverse() * enu;
+                        if (mode == apm_bridge::GimbalMode::MISSION)
+                            RCLCPP_WARN_THROTTLE(node_.get_logger(), *node_.get_clock(), 2000,
+                                "MISSION gimbal: single-axis roll protection; the camera is held");
                     }
                     // 期望为机身系相机姿态; 安装旋转在此换算成关节目标 (恒等安装不变)
                     auto target_joints = apm_bridge::gimbalJointAngles(relative, axes, cfg_.mount);
@@ -446,6 +470,7 @@ namespace custom_link_bridge
         xfrobot::GimbalConfig cfg_;
         std::array<double, 3> aim_target_degrees_;
         apm_bridge::GimbalTrackingController tracking_;
+        bool external_command_active_ = false;
         std::string host_, vehicle_, camera_;
         int port_;
         double timeout_;
@@ -468,6 +493,7 @@ namespace custom_link_bridge
     void AirsimGimbal::updateVehicleState(const sensor_msgs::msg::Imu &imu, double) { impl_->updateVehicleState(imu); }
     void AirsimGimbal::setMode(apm_bridge::GimbalMode mode) { impl_->setMode(mode); }
     void AirsimGimbal::updateTargetLos(const apm_bridge::TargetLos &target) { impl_->updateTargetLos(target); }
+    void AirsimGimbal::updateRateCommand(const apm_bridge::GimbalRateCommand &command) { impl_->updateRateCommand(command); }
 }
 #else
 namespace custom_link_bridge
@@ -483,5 +509,6 @@ namespace custom_link_bridge
     void AirsimGimbal::updateVehicleState(const sensor_msgs::msg::Imu &, double) {}
     void AirsimGimbal::setMode(apm_bridge::GimbalMode) {}
     void AirsimGimbal::updateTargetLos(const apm_bridge::TargetLos &) {}
+    void AirsimGimbal::updateRateCommand(const apm_bridge::GimbalRateCommand &) {}
 }
 #endif

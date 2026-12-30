@@ -258,6 +258,11 @@ GimbalConfig GimbalConfig::fromParameters(rclcpp::Node &node)
     cfg.tracking.max_accel_dps2 = param_f("gimbal.tracking_max_accel", cfg.tracking.max_accel_dps2);
     cfg.tracking.filter_tau = param_f("gimbal.tracking_filter_tau", cfg.tracking.filter_tau);
     cfg.tracking.los_timeout = param_f("gimbal.los_timeout", cfg.tracking.los_timeout);
+    // MISSION 执行导引节点 (drone_interceptor) 的云台速率指令: 代码与 ROS 节点的声明默认都是关
+    // (false), 两份剖面写 true; 指令无效或超过 command_timeout 未更新时, 回到本控制器的 LOS 律。
+    node.declare_parameter<bool>("gimbal.mission_command_from_interceptor", cfg.tracking.external_command);
+    node.get_parameter("gimbal.mission_command_from_interceptor", cfg.tracking.external_command);
+    cfg.tracking.command_timeout = param_f("gimbal.command_timeout", cfg.tracking.command_timeout);
     cfg.tracking.validate();
     if (!std::isfinite(cfg.pitch_hold_deg) || std::abs(cfg.pitch_hold_deg) > 90 ||
         !std::isfinite(cfg.roll_hold_enter_deg) || !std::isfinite(cfg.roll_hold_exit_deg) ||
@@ -646,6 +651,7 @@ void GimbalControl::run()
                 tracking_controller.reset();
                 control_mode = requested;
                 roll_hold_active = false;
+                external_command_active = false;   // a new mode logs the first step that executes the command
                 angle_trajectory_ready = false;
                 angle_axes = {};
                 for (size_t i = 0; i < 3; ++i)
@@ -1100,6 +1106,11 @@ void GimbalControl::updateTargetLos(const apm_bridge::TargetLos &target)
     tracking_controller.update(target);
 }
 
+void GimbalControl::updateRateCommand(const apm_bridge::GimbalRateCommand &command)
+{
+    tracking_controller.updateRateCommand(command);
+}
+
 void GimbalControl::updateMissionControl(double dt)
 {
     const double roll = std::abs(last_response.cam_angle[0] * 0.01);
@@ -1123,10 +1134,27 @@ void GimbalControl::updateMissionControl(double dt)
                 "MISSION gimbal stopped: feedback missing/stale or single-axis roll protection");
         return;
     }
-    auto rates = tracking_controller.step(
-        cfg.roll.present ? -last_response.cam_angle[0] * 0.01 * M_PI / 180.0 : 0.0, dt,
-        apm_bridge::GimbalTrackingController::Clock::now(), {cfg.roll.present, cfg.pitch.present, cfg.yaw.present});
-    if (node && !tracking_controller.fresh())
+    // MISSION 的速率: 导引节点 (drone_interceptor) 的指令有效且未过期时执行它, 否则用本控制
+    // 器自己的 LOS 律 (回退: 没有指令时的行为与引入指令之前相同)。两条路径共用控制器的斜率
+    // 状态, 切换连续; 律之后的保护 (窗口门、钳位、编码) 对两者一视同仁。
+    const std::array<bool, 3> axes_present = {cfg.roll.present, cfg.pitch.present, cfg.yaw.present};
+    std::array<double, 3> rates{};
+    const auto law = tracking_controller.stepMissionLaw(
+        rates, cfg.roll.present ? -last_response.cam_angle[0] * 0.01 * M_PI / 180.0 : 0.0, dt,
+        apm_bridge::GimbalTrackingController::Clock::now(), axes_present);
+    const bool external = law == apm_bridge::GimbalTrackingController::MissionLaw::External;
+    if (node && external != external_command_active)
+    {
+        external_command_active = external;
+        // 回到自己律的原因也写出来: 导引节点声明无效的指令, 还是没有新鲜的指令 (断流或超过
+        // command_timeout) - 事后分不清这两种, 就会把跟踪器丢框读成指令链路故障。
+        RCLCPP_INFO(node->get_logger(), external
+            ? "MISSION gimbal: executing the guidance node's rate command"
+            : law == apm_bridge::GimbalTrackingController::MissionLaw::OwnInvalid
+                ? "MISSION gimbal: the guidance node's rate command is invalid (valid = false); own LOS law"
+                : "MISSION gimbal: no fresh rate command from the guidance node; own LOS law");
+    }
+    if (node && !external && !tracking_controller.fresh())
         RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 2000,
                              "MISSION gimbal: target LOS missing/stale; decelerating to locked hold");
     const GimbalAxisConfig axes[3] = {cfg.roll, cfg.pitch, cfg.yaw};
@@ -1148,7 +1176,8 @@ void GimbalControl::updateMissionControl(double dt)
         // 门控只拦朝界外方向, 允许回界内。
         const double limit_lo = i == 1 ? cfg.missionJointMinDeg() : axes[i].min_deg;
         const double limit_hi = i == 1 ? cfg.missionJointMaxDeg() : axes[i].max_deg;
-        if (!axes[i].present || protection ||
+        // (单轴滚转保护在这里恒为假: 它成立的那拍已在函数开头整体归零并返回)
+        if (!axes[i].present ||
             (limit_lo < limit_hi &&
              ((angle <= limit_lo && speed < 0) || (angle >= limit_hi && speed > 0))))
             speed = 0;

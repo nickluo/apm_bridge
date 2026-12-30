@@ -157,10 +157,16 @@ if(BUILD_TESTING)
   ament_add_pytest_test(thrust_test_fit_test test/thrust_test_fit_test.py TIMEOUT 60)
   ament_add_pytest_test(bench_pid_test test/bench_pid_test.py TIMEOUT 240)
   ament_add_pytest_test(bench_angle_link_test test/bench_angle_link_test.py TIMEOUT 30)
-  # Six node-level tests with wall-clock waits: about 30 s once they all pass (the limit of 30 s
-  # was only ever met because one of them failed early).
-  ament_add_pytest_test(gimbal_node_test test/gimbal_node_test.py TIMEOUT 60)
+  # Fourteen node-level tests with wall-clock waits: 55-70 s once they all pass (TIMEOUT 120
+  # leaves the margin; the limit was 60 while there were eight).
+  ament_add_pytest_test(gimbal_node_test test/gimbal_node_test.py TIMEOUT 120)
   set_tests_properties(gimbal_node_test PROPERTIES
+    ENVIRONMENT "APM_BRIDGE_TEST_BINARY=$<TARGET_FILE:custom_link_bridge_node>")
+  # The node's exit while a CLI request is in flight (the link-up motor_idle query; a /fpv/cli
+  # request the FC never answers; the connect-time bind): three cases, the timeout at 5 s where one
+  # is awaited; the exit must take far less than the request's timeout.
+  ament_add_pytest_test(cli_exit_test test/cli_exit_test.py TIMEOUT 60)
+  set_tests_properties(cli_exit_test PROPERTIES
     ENVIRONMENT "APM_BRIDGE_TEST_BINARY=$<TARGET_FILE:custom_link_bridge_node>")
   ament_add_pytest_test(gimbal_protocol_test test/gimbal_pysim_test.py TIMEOUT 45)
   set_tests_properties(gimbal_protocol_test PROPERTIES
@@ -174,6 +180,13 @@ if(BUILD_TESTING)
   target_link_libraries(sitl_relay_test xfgimbal rclcpp::rclcpp)
   add_test(NAME sitl_relay_test COMMAND sitl_relay_test)
   set_tests_properties(sitl_relay_test PROPERTIES TIMEOUT 10)
+  # The custom link's CLI stop, on an in-process fake transport: a request in flight returns at
+  # once, later requests are refused, start() lets the CLI run again.
+  add_executable(custom_link_cli_stop_test
+    test/custom_link_cli_stop_test.cpp src/custom_link/transport.cpp src/custom_link/client.cpp)
+  target_link_libraries(custom_link_cli_stop_test xfgimbal rclcpp::rclcpp)
+  add_test(NAME custom_link_cli_stop_test COMMAND custom_link_cli_stop_test)
+  set_tests_properties(custom_link_cli_stop_test PROPERTIES TIMEOUT 30)
   add_executable(gimbal_interface_test
     test/gimbal_interface_test.cpp src/gimbal_factory.cpp src/airsim_gimbal.cpp src/strapdown_gimbal.cpp)
   target_link_libraries(gimbal_interface_test xfgimbal rclcpp::rclcpp tf2_geometry_msgs::tf2_geometry_msgs)
@@ -192,6 +205,11 @@ if(BUILD_TESTING)
     add_test(NAME gimbal_world_orientation_test COMMAND gimbal_interface_test --world-orientations)
     set_tests_properties(gimbal_world_orientation_test PROPERTIES TIMEOUT 30)
   endif()
+  # The guidance node's MISSION rate command through the executors (hardware PTY loops in every
+  # build, the AirSim loops only with the SDK): its own process, since its loops are wall-clock
+  # closed loops and the main run's boresightElevation() is sensitive to what precedes it.
+  add_test(NAME gimbal_external_command_test COMMAND gimbal_interface_test --external-command)
+  set_tests_properties(gimbal_external_command_test PROPERTIES TIMEOUT 120)
   option(APM_BRIDGE_AIRSIM_LIVE_TEST "Enable read-only reconstruction test against a running AirSim instance" OFF)
   if(APM_BRIDGE_AIRSIM AND APM_BRIDGE_AIRSIM_LIVE_TEST)
     add_test(NAME gimbal_airsim_live_test COMMAND gimbal_interface_test --airsim-live)

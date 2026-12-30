@@ -2044,6 +2044,662 @@ namespace
         std::cout << "PASS: missing AirSim SDK is an explicit error\n";
     }
 #endif
+
+    // ---- The guidance node's MISSION rate command through the executors (2026-12-29) ----
+    // Run as its own process (--external-command): these are wall-clock closed loops, and
+    // boresightElevation() in the main run is sensitive to what precedes it. The command is
+    // refreshed every tick the way the node's subscription delivers it (a command older than
+    // gimbal.command_timeout is not executed); the profile is the vehicle's and the simulator's
+    // (600 deg/s, 900 deg/s^2): +1 rad/s is 57.30 deg/s, i.e. op_value -573 in the vendor's
+    // nose-up sign, reached from rest in 64 ms.
+    //
+    // The C20S fake: every control packet is parsed; `feedback` is answered once per pump while
+    // `answer` is true. Without answers the gimbal sees no feedback while the packets it keeps
+    // sending are still read, so what the law outputs without feedback can be asserted.
+    class FakeC20S
+    {
+    public:
+        FakeC20S()
+        {
+            feedback.sync[0] = 0xB5;
+            feedback.sync[1] = 0x9A;
+            feedback.gbc_stat = 4;
+            feedback.cmd.value = 4;
+            feedback.cmd.stat = 1;
+        }
+        void pump(bool answer)
+        {
+            std::array<uint8_t, 4096> input{};
+            const auto count = ::read(pty.fd, input.data(), input.size());
+            if (count > 0)
+                buffer.insert(buffer.end(), input.begin(), input.begin() + count);
+            while (buffer.size() >= sizeof(xfrobot::Gcu2GbcPkt_t))
+            {
+                if (buffer[0] != 0xA9 || buffer[1] != 0x5B)
+                {
+                    buffer.erase(buffer.begin());
+                    continue;
+                }
+                const auto crc = crc16(buffer.data(), 38);
+                require(crc == ((uint16_t(buffer[38]) << 8) | buffer[39]), "C20S control CRC");
+                xfrobot::Gcu2GbcPkt_t packet;
+                std::memcpy(&packet, buffer.data(), sizeof(packet));
+                buffer.erase(buffer.begin(), buffer.begin() + sizeof(packet));
+                if (packet.cmd.value != 4)
+                    continue;
+                last = packet;
+                ++manual;
+                for (int i = 0; i < 3; ++i)
+                {
+                    min_op[i] = std::min(min_op[i], packet.gbc[i].op_value);
+                    max_op[i] = std::max(max_op[i], packet.gbc[i].op_value);
+                }
+            }
+            if (!answer)
+                return;
+            const auto checksum = crc16(reinterpret_cast<const uint8_t *>(&feedback), 24);
+            feedback.crc[0] = checksum >> 8;
+            feedback.crc[1] = checksum & 0xff;
+            require(::write(pty.fd, &feedback, sizeof(feedback)) == sizeof(feedback), "C20S feedback write");
+        }
+        // Extremes of op_value over the manual-control packets seen since the last arm().
+        void arm()
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                min_op[i] = 32767;
+                max_op[i] = -32768;
+            }
+        }
+        int16_t op(int axis) const { return last.gbc[axis].op_value; }
+        Pty pty;
+        xfrobot::Gbc2GcuPkt_t feedback{};
+        xfrobot::Gcu2GbcPkt_t last{};
+        int manual = 0;
+        int16_t min_op[3] = {32767, 32767, 32767}, max_op[3] = {-32768, -32768, -32768};
+    private:
+        std::vector<uint8_t> buffer;
+    };
+
+    // A C20S over a PTY with the pose callback: configured from parameters (the node's path:
+    // gimbal.model, gimbal.mission_command_from_interceptor, gimbal.command_timeout) or from a
+    // C++ config (the tools' path).
+    struct Rig
+    {
+        explicit Rig(const rclcpp::NodeOptions &node_options)
+            : node(std::make_shared<rclcpp::Node>(name(), node_options)), config(xfrobot::GimbalConfig::fromParameters(*node))
+        {
+            build();
+        }
+        explicit Rig(const xfrobot::GimbalConfig &given)
+            : node(std::make_shared<rclcpp::Node>(name())), config(given)
+        {
+            build();
+        }
+        // The MISSION window as the two profiles fly it (20..40: the camera's pitch relative to
+        // the body from 50 to 70 deg above the nose), the vehicle's tracking numbers, the
+        // vehicle's 75/70 protection band, no homing.
+        static rclcpp::NodeOptions options(bool from_interceptor, const std::vector<double> &mount = {},
+                                          double mission_min = -1000, double mission_max = 1000, double pitch_hold = 0.0)
+        {
+            std::vector<rclcpp::Parameter> overrides{
+                rclcpp::Parameter("gimbal.model", "C20S"),
+                rclcpp::Parameter("gimbal.mission_command_from_interceptor", from_interceptor),
+                rclcpp::Parameter("gimbal.command_timeout", 0.1),
+                rclcpp::Parameter("gimbal.tracking_gain", 2.0),
+                rclcpp::Parameter("gimbal.tracking_rate_feedforward", 1.0),
+                rclcpp::Parameter("gimbal.tracking_max_rate", 600.0),
+                rclcpp::Parameter("gimbal.tracking_max_accel", 900.0),
+                rclcpp::Parameter("gimbal.tracking_filter_tau", 0.12),
+                rclcpp::Parameter("gimbal.los_timeout", 0.5),
+                rclcpp::Parameter("gimbal.pitch_travel_min", -110.0),
+                rclcpp::Parameter("gimbal.pitch_travel_max", 110.0),
+                rclcpp::Parameter("gimbal.pitch_aim", 10.0),
+                rclcpp::Parameter("gimbal.pitch_hold", pitch_hold),
+                rclcpp::Parameter("gimbal.roll_hold_enter", 75.0),
+                rclcpp::Parameter("gimbal.roll_hold_exit", 70.0),
+                rclcpp::Parameter("gimbal.home_on_connect", false),
+                rclcpp::Parameter("gimbal.pitch_mission_min", mission_min),
+                rclcpp::Parameter("gimbal.pitch_mission_max", mission_max)};
+            if (!mount.empty())
+                overrides.emplace_back("gimbal.mount_rotation", mount);
+            rclcpp::NodeOptions result;
+            result.parameter_overrides(overrides);
+            return result;
+        }
+        void start(apm_bridge::GimbalMode mode)
+        {
+            gimbal->setMode(mode);
+            gimbal->start();
+        }
+        void stop() { gimbal->stop(); }
+        // tick: the per-iteration inputs (the command, the box, the fake's feedback fields)
+        void drive(int milliseconds, bool answer, const std::function<void()> &tick = {})
+        {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+            while (std::chrono::steady_clock::now() < deadline)
+            {
+                if (tick)
+                    tick();
+                fake.pump(answer);
+                gimbal->updateVehicleState(imu, 9.80665);
+                rclcpp::spin_some(node);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+        FakeC20S fake;
+        Capture capture;
+        rclcpp::Node::SharedPtr node;
+        xfrobot::GimbalConfig config;
+        std::unique_ptr<xfrobot::GimbalControl> gimbal;
+        sensor_msgs::msg::Imu imu = vehicle(0);
+    private:
+        static std::string name()
+        {
+            static int counter = 0;
+            return "gimbal_external_command_test_" + std::to_string(++counter);
+        }
+        void build()
+        {
+            gimbal = std::make_unique<xfrobot::GimbalControl>(*node, fake.pty.port, config,
+                [&](auto msg) { capture.receive(std::move(msg)); });
+        }
+    };
+
+    const apm_bridge::GimbalRateCommand kPitchDown{true, {0, 1, 0}, 0}; // camera FLU: +1 rad/s pitch-down
+    const apm_bridge::GimbalRateCommand kPitchUp{true, {0, -1, 0}, 0};  // camera FLU: 1 rad/s pitch-up
+
+    void externalCommandSustainedOnHardware()
+    {
+        Rig rig(Rig::options(true));
+        rig.start(apm_bridge::GimbalMode::MISSION);
+        rig.fake.arm();
+        rig.drive(150, true, [&] { rig.gimbal->updateRateCommand(kPitchDown); });
+        require(rig.fake.manual > 20, "no manual control packets from the gimbal");
+        const auto &pitch = rig.fake.last.gbc[1];
+        require(pitch.wk_mode == 1 && pitch.op_type == 2 && pitch.op_value == -573,
+                "hardware MISSION executes a fresh +1 rad/s pitch-down command as LOCK/REAL_SPEED op -573 exactly (no low-pass)");
+        const auto &roll = rig.fake.last.gbc[0];
+        const auto &yaw = rig.fake.last.gbc[2];
+        require(roll.op_value == 0 && yaw.op_value == 0 && roll.wk_mode == 1 && yaw.wk_mode == 1 &&
+                roll.op_type == 2 && yaw.op_type == 2,
+                "on the C20S the absent roll and yaw axes are locked at zero real speed under the command");
+        require(rig.fake.max_op[1] <= 0 && rig.fake.min_op[1] >= -573,
+                "the slew approaches the command from zero and never overshoots it");
+        rig.drive(200, true, [&] { rig.gimbal->updateRateCommand(kPitchDown); });
+        require(rig.fake.op(1) == -573, "sustained: the command is executed as long as it is fresh");
+        rig.stop();
+        std::cout << "PASS: hardware MISSION executes a fresh +1 rad/s command as -573 exactly, absent axes 0, sustained\n";
+    }
+
+    void externalCommandWindowGateOnHardware()
+    {
+        // The MISSION window gates the external command exactly as it gates the own law: only
+        // motion out of the window is blocked, inward motion goes. The bounds are the camera's
+        // pitch relative to the body through the mount (missionJointMin/MaxDeg); the encoder is
+        // placed half a degree outside each.
+        struct Case { const char *label; std::vector<double> mount; double boresight; };
+        const Case cases[] = {{"identity mount", {}, 0.0},
+                              {"upright mount", {0, 0, -1, 0, 1, 0, 1, 0, 0}, 90.0}};
+        for (const auto &c : cases)
+        {
+            Rig rig(Rig::options(true, c.mount, 20, 40));
+            const double lower = rig.config.missionJointMinDeg(), upper = rig.config.missionJointMaxDeg();
+            require(upper - lower > 10, "MISSION window bounds were not converted through the mount");
+            const auto at_joint = [&](double joint) {
+                rig.fake.feedback.mtr_angle[0] = static_cast<int16_t>(std::lround(-joint * 100)); // encoder: nose-down positive
+                rig.fake.feedback.cam_angle[1] = static_cast<int16_t>(std::lround((joint + c.boresight) * 100));
+            };
+            const auto check = [&](bool condition, const char *what) {
+                if (!condition)
+                    throw std::runtime_error(std::string(c.label) + ": " + what);
+            };
+            rig.start(apm_bridge::GimbalMode::MISSION);
+            rig.drive(300, true, [&] { at_joint(lower - .5); rig.gimbal->updateRateCommand(kPitchDown); });
+            check(rig.fake.op(1) == 0, "lower MISSION bound did not block an outward (pitch-down) command");
+            rig.drive(300, true, [&] { at_joint(lower - .5); rig.gimbal->updateRateCommand(kPitchUp); });
+            check(rig.fake.op(1) == 573, "lower MISSION bound did not let the inward (pitch-up) command through");
+            rig.drive(300, true, [&] { at_joint(upper + .5); rig.gimbal->updateRateCommand(kPitchUp); });
+            check(rig.fake.op(1) == 0, "upper MISSION bound did not block an outward (pitch-up) command");
+            rig.drive(300, true, [&] { at_joint(upper + .5); rig.gimbal->updateRateCommand(kPitchDown); });
+            check(rig.fake.op(1) == -573, "upper MISSION bound did not let the inward (pitch-down) command through");
+            rig.stop();
+        }
+        std::cout << "PASS: the MISSION window gates the external command at both bounds through the mount "
+                     "(identity and upright), inward allowed\n";
+    }
+
+    void externalCommandUnderRollProtection()
+    {
+        Rig rig(Rig::options(true));
+        rig.start(apm_bridge::GimbalMode::MISSION);
+        const auto tick = [&] { rig.gimbal->updateRateCommand(kPitchDown); };
+        rig.drive(200, true, tick);
+        require(rig.fake.op(1) == -573, "before the band the command is executed");
+        rig.fake.feedback.cam_angle[0] = 8000; // 80 deg of pitch-axis tilt: inside the 75/70 band
+        rig.drive(250, true, tick);
+        rig.fake.arm();
+        rig.drive(60, true, tick);
+        require(rig.fake.max_op[0] == 0 && rig.fake.max_op[1] == 0 && rig.fake.max_op[2] == 0 &&
+                rig.fake.last.gbc[1].op_type == 2 && rig.fake.last.gbc[1].wk_mode == 1,
+                "80 deg of pitch-axis tilt: the C20S roll protection zeroes a fresh command on every axis");
+        // 65 deg: below the exit. The controller was reset throughout the band, so the command
+        // is re-applied slewed from zero: the first motion is slower than the command.
+        rig.fake.feedback.cam_angle[0] = 6500;
+        rig.fake.arm();
+        int16_t first_motion = 0;
+        const auto release_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        while (std::chrono::steady_clock::now() < release_deadline)
+        {
+            tick();
+            rig.fake.pump(true);
+            if (first_motion == 0 && rig.fake.op(1) != 0)
+                first_motion = rig.fake.op(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        require(first_motion < 0 && first_motion > -573,
+                "released from the band: the command is re-applied slewed from zero (not jumped to -573)");
+        require(rig.fake.op(1) == -573 && rig.fake.op(0) == 0 && rig.fake.op(2) == 0,
+                "65 deg: released below the exit, the fresh command is executed again");
+        rig.stop();
+        std::cout << "PASS: the C20S roll protection dominates a fresh command (80 deg: all op 0; 65 deg: slewed back to -573)\n";
+    }
+
+    void externalCommandWithoutFeedback()
+    {
+        Rig rig(Rig::options(true));
+        rig.start(apm_bridge::GimbalMode::MISSION);
+        const auto tick = [&] { rig.gimbal->updateRateCommand(kPitchDown); };
+        rig.drive(200, true, tick);
+        require(rig.fake.op(1) == -573 && rig.capture.count() > 0,
+                "with feedback: the command is executed and poses are published");
+        // Feedback stops; the command keeps arriving.
+        rig.drive(250, false, tick);
+        rig.fake.arm();
+        rig.drive(100, false, tick);
+        require(rig.fake.max_op[0] == 0 && rig.fake.max_op[1] == 0 && rig.fake.max_op[2] == 0 && rig.fake.manual > 5,
+                "200 ms without feedback: the law is stopped (op 0) although the command is fresh");
+        const auto count = rig.capture.count();
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        rclcpp::spin_some(rig.node);
+        require(rig.capture.count() == count, "without feedback no camera pose is published");
+        rig.drive(200, true, tick);
+        require(rig.fake.op(1) == -573 && rig.capture.count() > count,
+                "feedback back: the command is executed and the poses return");
+        rig.stop();
+        std::cout << "PASS: no feedback for 350 ms stops a fresh command (op 0) and publishes no pose; it recovers\n";
+    }
+
+    void externalCommandIgnoredOutsideMission()
+    {
+        Rig rig(Rig::options(true, {}, -1000, 1000, -7.0));
+        rig.start(apm_bridge::GimbalMode::AIM);
+        rig.drive(300, true);
+        require(rig.fake.last.gbc[1].op_type == 2 && rig.fake.op(1) == 6000,
+                "AIM: the rate toward pitch_aim saturates at 600 deg/s (camera level, 80 deg to go)");
+        const auto aim_op = rig.fake.op(1);
+        rig.drive(300, true, [&] { rig.gimbal->updateRateCommand(kPitchDown); });
+        require(rig.fake.last.gbc[1].op_type == 2 && rig.fake.op(1) == aim_op,
+                "AIM: a fresh command changes nothing (still its rate toward pitch_aim)");
+        rig.gimbal->setMode(apm_bridge::GimbalMode::HORIZON);
+        rig.drive(1500, true); // the LOCK angle trajectory settles on pitch_hold
+        require(rig.fake.last.gbc[1].op_type == 0 && rig.fake.op(1) == -700,
+                "HORIZON: LOCK angle toward pitch_hold -7 (op -700) once settled");
+        const auto horizon_op = rig.fake.op(1);
+        rig.drive(300, true, [&] { rig.gimbal->updateRateCommand(kPitchDown); });
+        require(rig.fake.last.gbc[1].op_type == 0 && rig.fake.op(1) == horizon_op,
+                "HORIZON: a fresh command changes nothing (still the angle toward pitch_hold)");
+        rig.gimbal->setMode(apm_bridge::GimbalMode::MISSION);
+        rig.drive(200, true, [&] { rig.gimbal->updateRateCommand(kPitchDown); });
+        require(rig.fake.last.gbc[1].op_type == 2 && rig.fake.op(1) == -573, "entering MISSION: the command is executed");
+        rig.stop();
+        std::cout << "PASS: a fresh command is not executed in AIM or HORIZON; entering MISSION executes it\n";
+    }
+
+    void externalCommandExpiryOnHardware()
+    {
+        Rig rig(Rig::options(true));
+        rig.start(apm_bridge::GimbalMode::MISSION);
+        const apm_bridge::TargetLos box{true, .2, 0, 0, 0}; // 0.2 rad below the optical axis
+        const auto feed_box = [&] { rig.gimbal->updateTargetLos(box); };
+        rig.drive(1200, true, feed_box);
+        require(rig.fake.op(1) == -229,
+                "own law with a fresh box 0.2 rad down: gain 2 -> 0.4 rad/s = 22.9 deg/s pitch-down (op -229)");
+        rig.drive(300, true, [&] { feed_box(); rig.gimbal->updateRateCommand(kPitchUp); });
+        require(rig.fake.op(1) == 573, "a fresh command replaces the own law");
+        // The command stops coming (its last copy expires after 0.1 s); the box stays fresh.
+        rig.drive(1300, true, feed_box);
+        require(rig.fake.op(1) == -229, "expired: the own law's output again with a fresh box");
+        // No box either: the rates decay to zero.
+        rig.drive(1500, true, [&] { rig.gimbal->updateTargetLos({}); });
+        require(rig.fake.op(1) == 0 && rig.fake.op(0) == 0 && rig.fake.op(2) == 0,
+                "expired with no box: the rates decay to 0");
+        rig.stop();
+        std::cout << "PASS: an expired command hands MISSION back to the own law (fresh box: op -229; no box: 0)\n";
+    }
+
+    void externalCommandSwitchedOffOnHardware()
+    {
+        // gimbal.mission_command_from_interceptor false (the parameter), and the C++ default
+        // path the tools use: a stored command changes nothing.
+        for (int variant = 0; variant < 2; ++variant)
+        {
+            std::unique_ptr<Rig> rig;
+            if (variant == 0)
+            {
+                rig = std::make_unique<Rig>(Rig::options(false));
+            }
+            else
+            {
+                auto config = xfrobot::GimbalConfig::defaultsFor(xfrobot::GimbalModel::C20S);
+                config.pitch.min_deg = -110;
+                config.pitch.max_deg = 110;
+                config.pitch_aim_deg = 10;
+                config.tracking.max_rate_dps = 600;
+                config.tracking.max_accel_dps2 = 900;
+                config.tracking.filter_tau = .12;
+                config.tracking.los_timeout = .5;
+                require(!config.tracking.external_command, "the C++ default keeps the external command off");
+                rig = std::make_unique<Rig>(config);
+            }
+            require(!rig->config.tracking.external_command, "the switch must be off in this loop");
+            rig->start(apm_bridge::GimbalMode::MISSION);
+            const apm_bridge::TargetLos box{true, .2, 0, 0, 0};
+            const auto feed_box = [&] { rig->gimbal->updateTargetLos(box); };
+            rig->drive(1200, true, feed_box);
+            require(rig->fake.op(1) == -229, "own law before the command");
+            rig->drive(300, true, [&] { feed_box(); rig->gimbal->updateRateCommand(kPitchUp); });
+            require(rig->fake.op(1) == -229, "switch off: a fresh command changes nothing (the own law's output stays)");
+            rig->stop();
+        }
+        std::cout << "PASS: with the switch off (parameter false, C++ default) a fresh command is not executed\n";
+    }
+
+    void externalCommandRejectedOnHardware()
+    {
+        Rig rig(Rig::options(true));
+        rig.start(apm_bridge::GimbalMode::MISSION);
+        const auto tick = [&] { rig.gimbal->updateRateCommand(kPitchDown); };
+        const auto rejected = [&](const apm_bridge::GimbalRateCommand &command, const char *what) {
+            bool thrown = false;
+            try { rig.gimbal->updateRateCommand(command); }
+            catch (const std::invalid_argument &) { thrown = true; }
+            require(thrown, what);
+            // No refresh for 30 ms: the previous command must still be in force.
+            rig.drive(30, true);
+            require(rig.fake.op(1) == -573, "after a rejected command the previous command stays in force");
+        };
+        rig.drive(200, true, tick);
+        rejected({true, {0, std::numeric_limits<double>::quiet_NaN(), 0}, 0}, "a NaN rate is rejected at the executor");
+        rig.drive(100, true, tick);
+        rejected({true, {0, std::numeric_limits<double>::infinity(), 0}, 0}, "an infinite rate is rejected at the executor");
+        rig.drive(100, true, tick);
+        rejected({true, {0, 1, 0}, -.05}, "a stamp ahead of the clock (negative age) is rejected at the executor");
+        rig.stop();
+        std::cout << "PASS: NaN/inf rates and a stamp ahead of the clock are rejected; the previous command stays\n";
+    }
+
+#ifdef APM_BRIDGE_AIRSIM
+    // The simulator as an RPC capture: the camera is an ideal servo on the world orientation
+    // MISSION/HORIZON send (simSetCameraOrientationWorld); AIM's relative poses land against the
+    // still airframe. Every world orientation is recorded with its arrival time.
+    class FakeAirSim
+    {
+    public:
+        FakeAirSim() : server("127.0.0.1", 0)
+        {
+            server.bind("simGetCameraInfo", [&](const std::string &, const std::string &) {
+                std::lock_guard<std::mutex> lock(mutex);
+                RpcCamera result;
+                result.pose.orientation = toRpc(camera_world);
+                return result;
+            });
+            server.bind("simGetVehiclePose", [&](const std::string &) {
+                std::lock_guard<std::mutex> lock(mutex);
+                RpcPose result;
+                result.orientation = toRpc(body_ned);
+                return result;
+            });
+            server.bind("simSetCameraPose", [&](const std::string &, const RpcPose &pose, const std::string &) {
+                std::lock_guard<std::mutex> lock(mutex);
+                camera_world = body_ned * fromRpc(pose.orientation);
+                ++relative_writes;
+            });
+            server.bind("simSetCameraOrientationWorld",
+                [&](const std::string &, const RpcOrientation &orientation, const std::string &) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    camera_world = fromRpc(orientation);
+                    world.push_back(WorldCommand{camera_world, std::chrono::steady_clock::now()});
+                });
+            server.async_run(1);
+        }
+        ~FakeAirSim() { server.stop(); }
+        struct WorldCommand
+        {
+            tf2::Quaternion orientation; // NED, what the plant holds
+            std::chrono::steady_clock::time_point stamp;
+        };
+        std::vector<WorldCommand> worldCommands() const
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            return world;
+        }
+        size_t relativeWrites() const
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            return relative_writes;
+        }
+        // The pitch joint the camera holds relative to the still airframe (the upright mount: a
+        // rotation about Y by 90 + joint), the quantity the MISSION window gates on.
+        double joint() const
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const tf2::Matrix3x3 relative(camera_world);
+            return std::atan2(relative[0][2], relative[0][0]) * 180 / M_PI - 90;
+        }
+        int port() const { return server.port(); }
+    private:
+        static RpcOrientation toRpc(const tf2::Quaternion &q) { return RpcOrientation{q.x(), q.y(), q.z(), q.w()}; }
+        static tf2::Quaternion fromRpc(const RpcOrientation &q)
+        {
+            return tf2::Quaternion(q.x_val, q.y_val, q.z_val, q.w_val).normalized();
+        }
+        rpc::server server;
+        mutable std::mutex mutex;
+        tf2::Quaternion camera_world{0, 0, 0, 1};
+        const tf2::Quaternion body_ned{0, 0, 0, 1};
+        std::vector<WorldCommand> world;
+        size_t relative_writes = 0;
+    };
+
+    // The AirSim executor over the RPC capture, configured as the simulator flies it
+    // (world orientation commands, the vehicle's tracking numbers, no homing).
+    struct AirsimRig
+    {
+        AirsimRig(const FakeAirSim &simulator, const std::vector<rclcpp::Parameter> &extra)
+            : node(std::make_shared<rclcpp::Node>(name(), options(simulator, extra)))
+        {
+            node->declare_parameter<bool>("airsim.enabled", false);
+            gimbal = apm_bridge::createGimbal(*node, [&](auto msg) { capture.receive(std::move(msg)); });
+            require(gimbal != nullptr, "AirSim gimbal missing");
+        }
+        static rclcpp::NodeOptions options(const FakeAirSim &simulator, const std::vector<rclcpp::Parameter> &extra)
+        {
+            std::vector<rclcpp::Parameter> overrides{
+                rclcpp::Parameter("airsim.enabled", true),
+                rclcpp::Parameter("airsim.port", static_cast<int64_t>(simulator.port())),
+                rclcpp::Parameter("airsim.vehicle_name", "TestVehicle"),
+                rclcpp::Parameter("airsim.timeout", .2),
+                rclcpp::Parameter("airsim.world_orientation_commands", true),
+                rclcpp::Parameter("gimbal.model", "C20S"),
+                rclcpp::Parameter("gimbal.mission_command_from_interceptor", true),
+                rclcpp::Parameter("gimbal.command_timeout", 0.1),
+                rclcpp::Parameter("gimbal.tracking_gain", 2.0),
+                rclcpp::Parameter("gimbal.tracking_rate_feedforward", 1.0),
+                rclcpp::Parameter("gimbal.tracking_max_rate", 600.0),
+                rclcpp::Parameter("gimbal.tracking_max_accel", 900.0),
+                rclcpp::Parameter("gimbal.tracking_filter_tau", 0.12),
+                rclcpp::Parameter("gimbal.los_timeout", 0.5),
+                rclcpp::Parameter("gimbal.pitch_travel_min", -110.0),
+                rclcpp::Parameter("gimbal.pitch_travel_max", 110.0),
+                rclcpp::Parameter("gimbal.pitch_aim", 10.0),
+                rclcpp::Parameter("gimbal.pitch_hold", -7.0),
+                rclcpp::Parameter("gimbal.roll_hold_enter", 75.0),
+                rclcpp::Parameter("gimbal.roll_hold_exit", 70.0),
+                rclcpp::Parameter("gimbal.home_on_connect", false)};
+            overrides.insert(overrides.end(), extra.begin(), extra.end());
+            rclcpp::NodeOptions result;
+            result.parameter_overrides(overrides);
+            return result;
+        }
+        void drive(int milliseconds, const std::function<void()> &tick = {})
+        {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+            while (std::chrono::steady_clock::now() < deadline)
+            {
+                if (tick)
+                    tick();
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+        Capture capture;
+        rclcpp::Node::SharedPtr node;
+        std::unique_ptr<apm_bridge::Gimbal> gimbal;
+    private:
+        static std::string name()
+        {
+            static int counter = 0;
+            return "gimbal_external_command_airsim_test_" + std::to_string(++counter);
+        }
+    };
+
+    const tf2::Quaternion nedToEnuFlu(const tf2::Quaternion &ned)
+    {
+        // NED/FRD -> ENU/FLU: the frame the node computes in and publishes
+        const tf2::Matrix3x3 ned_to_enu(0, 1, 0, 1, 0, 0, 0, 0, -1);
+        const tf2::Matrix3x3 flu_to_frd(1, 0, 0, 0, -1, 0, 0, 0, -1);
+        tf2::Quaternion result;
+        (ned_to_enu * tf2::Matrix3x3(ned) * flu_to_frd).getRotation(result);
+        return result.normalized();
+    }
+
+    void externalCommandAirsimRate()
+    {
+        FakeAirSim fake;
+        AirsimRig rig(fake, {});
+        rig.gimbal->updateVehicleState(vehicle(0), 9.80665);
+        rig.gimbal->setMode(apm_bridge::GimbalMode::MISSION);
+        rig.gimbal->start();
+        rig.drive(1000, [&] { rig.gimbal->updateRateCommand(kPitchDown); });
+        rig.gimbal->stop();
+        const auto world = fake.worldCommands();
+        require(world.size() > 20, "AirSim MISSION sent no world orientations");
+        size_t checked = 0;
+        double total_angle = 0, total_time = 0;
+        for (size_t i = 1; i < world.size(); ++i)
+        {
+            const double dt = std::chrono::duration<double>(world[i].stamp - world[i - 1].stamp).count();
+            if (dt < .005 || dt > .1)
+                continue;
+            // the slew (64 ms) and the mode-change transient are over: every step is at the command
+            if (std::chrono::duration<double>(world[i - 1].stamp - world.front().stamp).count() < .25)
+                continue;
+            const auto previous = nedToEnuFlu(world[i - 1].orientation), current = nedToEnuFlu(world[i].orientation);
+            auto delta = previous.inverse() * current;
+            if (delta.w() < 0)
+                delta = tf2::Quaternion(-delta.x(), -delta.y(), -delta.z(), -delta.w());
+            const tf2::Vector3 axis(delta.x(), delta.y(), delta.z());
+            const double angle = 2 * std::atan2(axis.length(), delta.w());
+            require(axis.normalized().y() > .999, "AirSim MISSION: the world orientation must turn about the camera's y axis");
+            // measured on the development machine: every step within 1% (the node's dt and the
+            // arrival stamps are taken a few ms apart); 5% leaves room for scheduling jitter
+            require(std::abs(angle - dt) < .05 * dt + 1e-4, "AirSim MISSION: consecutive world orientations must differ by 1 rad/s x dt");
+            total_angle += angle;
+            total_time += dt;
+            ++checked;
+        }
+        require(checked > 15 && std::abs(total_angle / total_time - 1.0) < .03,
+                "AirSim MISSION: a fresh +1 rad/s command turns the camera at 1 rad/s about its y axis");
+        std::cout << "PASS: AirSim MISSION executes a fresh +1 rad/s command as a world turn about the camera's y axis at "
+                  << total_angle / total_time << " rad/s over " << checked << " steps\n";
+    }
+
+    void externalCommandAirsimWindowGate()
+    {
+        FakeAirSim fake;
+        const std::vector<double> upright{0, 0, -1, 0, 1, 0, 1, 0, 0};
+        const std::vector<rclcpp::Parameter> window{rclcpp::Parameter("gimbal.mount_rotation", upright),
+                                                    rclcpp::Parameter("gimbal.pitch_mission_min", -20.0),
+                                                    rclcpp::Parameter("gimbal.pitch_mission_max", 45.0)};
+        {
+            // The window's joint bounds as the bridge converts them: 20..45 deg above the nose
+            // is joint [-45, 20] on the upright mount.
+            auto twin = std::make_shared<rclcpp::Node>("gimbal_external_command_bounds", AirsimRig::options(fake, window));
+            const auto config = xfrobot::GimbalConfig::fromParameters(*twin);
+            require(std::abs(config.missionJointMinDeg() + 45) < 1e-6 && std::abs(config.missionJointMaxDeg() - 20) < 1e-6,
+                    "upright mount: the window -20/45 must be joint [-45, 20]");
+        }
+        AirsimRig rig(fake, window);
+        rig.gimbal->updateVehicleState(vehicle(0), 9.80665);
+        rig.gimbal->setMode(apm_bridge::GimbalMode::AIM);
+        rig.gimbal->start();
+        rig.drive(1500);
+        require(std::abs(fake.joint() + 10) < 1, "AIM did not put the joint at -10 (80 deg above the nose)");
+        tf2::Quaternion aim_camera;
+        tf2::fromMsg(rig.capture.last().orientation, aim_camera);
+        // a world target 0.2 rad below the AIM line (joint about -21.5: inside the window)
+        const auto target = tf2::quatRotate(aim_camera, tf2::Vector3(std::cos(.2), 0, -std::sin(.2)));
+        rig.gimbal->setMode(apm_bridge::GimbalMode::MISSION);
+        // Pitch-up: the joint runs to the upper window bound and is pinned there while the
+        // command keeps asking for more (no target is fed: the own law alone would hold). The
+        // gate acts on the measured joint, so the pin sits at most one step (57 deg/s x dt) past
+        // the bound: 20.4 in practice.
+        rig.drive(1500, [&] { rig.gimbal->updateRateCommand(kPitchUp); });
+        const double upper = fake.joint();
+        require(upper >= 19.99 && upper <= 26, "AirSim MISSION window: the upper bound must pin the joint at 20 deg under the command");
+        rig.drive(300, [&] { rig.gimbal->updateRateCommand(kPitchUp); });
+        require(std::abs(fake.joint() - upper) < .05, "AirSim MISSION window: the joint must stay pinned at the upper bound");
+        // Pitch-down: down to the lower bound.
+        rig.drive(2000, [&] { rig.gimbal->updateRateCommand(kPitchDown); });
+        const double lower = fake.joint();
+        require(lower <= -44.99 && lower >= -51, "AirSim MISSION window: the lower bound must pin the joint at -45 deg under the command");
+        rig.drive(300, [&] { rig.gimbal->updateRateCommand(kPitchDown); });
+        require(std::abs(fake.joint() - lower) < .05, "AirSim MISSION window: the joint must stay pinned at the lower bound");
+        // The command stops coming: the own law centres the target fed with updateTargetLos,
+        // moving inward from the lower bound.
+        double error = 0;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+        while (std::chrono::steady_clock::now() < until)
+        {
+            tf2::Quaternion camera;
+            tf2::fromMsg(rig.capture.last().orientation, camera);
+            const auto ray = tf2::quatRotate(camera.inverse(), target);
+            error = std::atan2(-ray.z(), std::hypot(ray.x(), ray.y()));
+            rig.gimbal->updateTargetLos({true, error, 0, 0, 0});
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        require(std::abs(error) < .03, "AirSim: an expired command must hand MISSION to the own law, which centres the target");
+        require(fake.joint() > lower + 10, "AirSim: the own law must bring the joint back inward from the lower bound");
+        rig.gimbal->stop();
+        std::cout << "PASS: AirSim MISSION window pins the joint at 20 / -45 deg under the command; expiry centres a target again\n";
+    }
+#endif
+
+    void externalCommandLoops()
+    {
+        externalCommandSustainedOnHardware();
+        externalCommandWindowGateOnHardware();
+        externalCommandUnderRollProtection();
+        externalCommandWithoutFeedback();
+        externalCommandIgnoredOutsideMission();
+        externalCommandExpiryOnHardware();
+        externalCommandSwitchedOffOnHardware();
+        externalCommandRejectedOnHardware();
+#ifdef APM_BRIDGE_AIRSIM
+        externalCommandAirsimRate();
+        externalCommandAirsimWindowGate();
+#endif
+    }
 }
 
     void bodyRatePropagation()
@@ -2134,6 +2790,14 @@ int main(int argc, char **argv)
     rclcpp::init(argc, argv);
     try
     {
+        // The guidance node's rate command through the executors: its own process (wall-clock
+        // closed loops; boresightElevation() below is sensitive to what precedes it).
+        if (argc > 1 && std::string(argv[1]) == "--external-command")
+        {
+            externalCommandLoops();
+            rclcpp::shutdown();
+            return 0;
+        }
 #ifdef APM_BRIDGE_AIRSIM
         if (argc > 1 && std::string(argv[1]) == "--airsim-live")
         {

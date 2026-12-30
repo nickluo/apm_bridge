@@ -301,6 +301,7 @@ public:
     void updateVehicleState(const sensor_msgs::msg::Imu &imu, double gravity) override;
     void setMode(apm_bridge::GimbalMode mode) override;
     void updateTargetLos(const apm_bridge::TargetLos &target) override;
+    void updateRateCommand(const apm_bridge::GimbalRateCommand &command) override;
 
     bool is_running() const;
     // home_on_connect 首次连接回中完成前为 false (期间锁定+零速)。
@@ -382,6 +383,7 @@ private:
     GimbalConfig cfg;
     std::array<double, 3> aim_target_degrees;
     apm_bridge::GimbalTrackingController tracking_controller;
+    bool external_command_active = false; // MISSION 的速率来自导引节点的指令 (仅工作线程读写)
     apm_bridge::GimbalAngleTrajectory angle_trajectory;
     bool angle_trajectory_ready = false;
     std::array<bool, 3> angle_axes{};

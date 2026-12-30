@@ -91,6 +91,11 @@ namespace custom_link
         void stop();
         bool isUp() const { return up_.load(); }
 
+        /// 关停 CLI 而链路线程照常：在途请求立刻以 "client stopping" 失败返回（等在 cliCommand 里的
+        /// 线程被唤醒），之后的请求不再上线、直接返回同一错误。给节点析构用：先停 CLI 再 join
+        /// 调用它的线程，join 不必等到 cli.timeout_s。start() 重新放开。
+        void stopCli();
+
         /// 控制量（ROS 回调线程写，发送线程读）。valid=false 后停止发送
         /// 0x20，FC 看门狗超时自动退回 RC。
         void setControl(const ControlInput &input, bool valid);
@@ -217,10 +222,14 @@ namespace custom_link
         std::mutex write_mtx_;
 
         // CLI 请求/响应：cli_mtx_ 串行化并发调用；cli_state_mtx_ + cv 在
-        // 调用线程（等待）与读取线程（收块）之间交接单条在途响应
+        // 调用线程（等待）与读取线程（收块）之间交接单条在途响应。
+        // cli_stopped_ 由 stopCli() 置位（持 cli_state_mtx_ 读取）：在途请求已失败，新请求
+        // 登记前看到它就直接返回——两条路径在 cli_state_mtx_ 上互斥，所以没有“停了之后
+        // 又登记一条没人叫醒的请求”的窗口。
         std::mutex cli_mtx_;
         std::mutex cli_state_mtx_;
         std::condition_variable cli_cv_;
+        std::atomic_bool cli_stopped_{false};
         uint16_t cli_req_id_ = 0;       // 持 cli_mtx_ 递增，0 永不分配
         struct
         {

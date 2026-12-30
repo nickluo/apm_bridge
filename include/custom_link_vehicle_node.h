@@ -10,6 +10,7 @@
 #include <std_msgs/msg/string.hpp>
 #include <vision_msgs/msg/detection2_d.hpp>
 #include <geometry_msgs/msg/vector3_stamped.hpp>
+#include "quadrotor_msgs/msg/gimbal_command.hpp"
 #include "quadrotor_msgs/msg/control_command.hpp"
 #include "quadrotor_msgs/msg/low_level_feedback.hpp"
 #include "quadrotor_msgs/srv/cli_command.hpp"
@@ -124,6 +125,7 @@ namespace custom_link_bridge
         rclcpp::Subscription<std_msgs::msg::Int8>::SharedPtr radar_state_sub;
         rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr mission_state_sub;
         rclcpp::Subscription<vision_msgs::msg::Detection2D>::SharedPtr target_bbox_sub;
+        rclcpp::Subscription<quadrotor_msgs::msg::GimbalCommand>::SharedPtr gimbal_command_sub;
         rclcpp::Subscription<std_msgs::msg::Header>::SharedPtr gimbal_trigger_sub;
         rclcpp::TimerBase::SharedPtr gimbal_mode_timer;
 

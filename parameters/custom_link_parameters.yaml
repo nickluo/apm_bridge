@@ -168,6 +168,10 @@ custom_link_bridge:
       # MISSION 的目标视线由本节点从 /fpv/target_bbox 自己算 (不再订阅 /fpv/target_los):
       # 框用它的时间戳最近的 /fpv/gimbal 样本读取, 内参见顶层 `camera` 段。
       los_rate_tau: 0.12 # 秒; 视线角速度低通 (跟踪器的 los.rate_filter_tau)。
+      # MISSION 云台速率指令的来源: true 时执行导引节点 (drone_interceptor) 发到 /fpv/gimbal_command 的关节角速率
+      # (相机 FLU, rad/s), 指令无效或超过 command_timeout 未更新时回到本节点的 LOS 律; false 时始终用本节点的律。
+      mission_command_from_interceptor: true
+      command_timeout: 0.1 # 秒; 指令超过这个年龄不执行。
       # 云台机型: C20S (单轴) / C40D (卧式两轴) / C200T (三轴)，决定参与控制的轴。
       model: "C20S"
       # ---- 机械行程限位 (编码器/关节域, 抬头正; 由图纸实测) ----
@@ -185,7 +189,7 @@ custom_link_bridge:
       # 是相机指向的约束, 不随安装方式改变含义)。桥把两条边界经 mount 换算到关节域后
       # 门控: 立装下光轴高出机头的仰角 = 关节角 + 90°, 所以 min=-20/max=45 对应关节
       # [-45°, 20°] (机头上方 45° 到过顶 20°)。默认不设 = 机械行程全范围; 须与机械行程相交。
-      # max 须与拦截器的 controller.gimbal_window_min_deg (= 90 - max) 成对修改。
+      # max 须与拦截器的 gimbal.gimbal_window_min_deg (= 90 - max) 成对修改。
       pitch_mission_min: -20.0
       pitch_mission_max: 45.0
       # pitch_roll_speed_scale: 12.0

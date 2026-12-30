@@ -75,6 +75,7 @@ namespace custom_link
     {
         if (running_.exchange(true))
             return;
+        cli_stopped_.store(false);
         reader_thread_ = std::thread(&Client::readerLoop, this);
         sender_thread_ = std::thread(&Client::senderLoop, this);
     }
@@ -86,13 +87,19 @@ namespace custom_link
             reader_thread_.join();
         if (sender_thread_.joinable())
             sender_thread_.join();
-        {
-            std::lock_guard<std::mutex> lk(cli_state_mtx_);
-            failCliPendingLocked("client stopped");
-        }
-        cli_cv_.notify_all();
+        stopCli();
         transport_->close();
         up_ = false;
+    }
+
+    void Client::stopCli()
+    {
+        cli_stopped_.store(true);
+        {
+            std::lock_guard<std::mutex> lk(cli_state_mtx_);
+            failCliPendingLocked("client stopping");
+        }
+        cli_cv_.notify_all();
     }
 
     void Client::setControl(const ControlInput &input, bool valid)
@@ -484,6 +491,12 @@ namespace custom_link
         std::memcpy(p.args, args.c_str(), args.size() + 1);
         {
             std::lock_guard<std::mutex> lk(cli_state_mtx_);
+            if (cli_stopped_.load())
+            {
+                // 停了之后登记的请求没人叫醒：不上线，直接回错
+                result.error = "client stopping";
+                return result;
+            }
             cli_req_id_ = static_cast<uint16_t>(cli_req_id_ + 1);
             if (cli_req_id_ == 0)
                 cli_req_id_ = 1;               // 0 是"无在途请求"哨兵，永不分配

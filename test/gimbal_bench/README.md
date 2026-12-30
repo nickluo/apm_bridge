@@ -19,7 +19,8 @@
 /usr/bin/python3 -I probe_manual_log.py /tmp/log.tsv
 ```
 注意：若上一工具退出时发过 STOP（如 gimbal_selftest/驱动），需先发 START（probe 脚本会在
-首包发 cmd=2 的场合自行处理；手动场景用 probe_rate_fpv_domain.py 开头补发）。
+首包发 cmd=2 的场合自行处理；手动场景用 probe_rate_fpv_domain.py 开头补发）。桥节点退出时会发
+STOP：之后状态字 `gbc_stat` 读 2（停止）时云台不执行任何指令，先发 1 s 的 START。
 
 ## `mission_live.py` — MISSION 模式真机验证
 
@@ -39,6 +40,23 @@ ROS_DOMAIN_ID=<id> python3 mission_live.py --binary /path/to/custom_link_bridge_
 （真机台架实测 97/97 个采样的俯仰指令为 0）。注意：armed 必须先于 mission 置位（同时置位会因
 mission_blocked 锁存而进不了 MISSION——真机流程中由拦截器保证此顺序）；假飞控 0x12 的 mode_flags
 需带 OFFBOARD 位 (1<<13) 使 rc_manual=false；0x10 必须是完整 24 字节帧（节点丢弃短帧）。
+
+`--command-law K`（2026-12-29）：本脚本充当导引节点，不发框，改发 `quadrotor_msgs/msg/GimbalCommand`
+（rate.y = K × 关节角误差，限 ±60°/s），验证桥执行导引节点指令的路径——是执行器路径：本脚本只发
+指令、不发框，断流后的“自己的律”是没有目标的保持。梯形目标之后加七段：NaN 速率、超前 1 s 的时间戳、
+负数秒的时间戳各一条（节点各记一条拒收、不退出；拒收日志 2 s 节流，所以每段 2.3 s）、指令断流
+（回到桥自己的 LOS 律并保持）、恢复、指向 MISSION 窗口下界之外（窗口门把相机停在 45° 附近）、
+再指回窗口内。要用带这个功能的桥二进制
+（ROS 环境里有带 `GimbalCommand` 的 quadrotor_msgs）：
+
+```
+ROS_DOMAIN_ID=<id> python3 mission_live.py --binary <新的 custom_link_bridge_node> --command-law 1.5
+```
+
+2026-12-29 真机（fw38，K 1.5）：ALL PASS——88/75/60/48/60 每级与目标差 ≤ 0.03°；三条坏指令各记一条
+`Rejecting gimbal rate command`，节点仍在目标上；断流后 `own LOS law`，保持差 ≤ 0.03°；窗口下界停在
+41.4–41.8°（基准座后倾约 4–5°），再指回 60°。负数秒那条是同日终审补的：它让 `rclcpp::Time` 抛
+`std::runtime_error`，原先只接 `invalid_argument` 的 catch 接不住，节点会退出。
 
 ## 立装 C20S 台架实测（2026-12-14，fw38，`doc/gimbal_protocol_verified.md` 的补充）
 

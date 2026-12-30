@@ -11,11 +11,15 @@ import time
 
 import pytest
 import rclpy
+import yaml
 from rclpy.context import Context
 from rclpy.executors import SingleThreadedExecutor
-from rclpy.node import Node
+from rclpy.node import Node, NodeNameNonExistentError
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from rclpy.time import Time
+from builtin_interfaces.msg import Time as TimeMsg
+from geometry_msgs.msg import Vector3
+from quadrotor_msgs.msg import GimbalCommand
 from mavros_msgs.msg import RCIn
 from std_msgs.msg import Bool, Float32MultiArray, Header, Int8, String
 from vision_msgs.msg import Detection2D
@@ -959,3 +963,406 @@ def test_esc_telemetry_publishes_motor_rpm(tmp_path, monkeypatch):
         executor.shutdown()
         node.destroy_node()
         rclpy.shutdown(context=context)
+
+
+# ---------------------------------------------------------------------------------------------
+# The MISSION gimbal command of the guidance node (drone_interceptor) on /fpv/gimbal_command
+# (quadrotor_msgs/GimbalCommand): the executor runs it in place of its own LOS law while it is
+# valid and fresh. gimbal.mission_command_from_interceptor (C++ default false, true in both
+# parameter files) is the switch, gimbal.command_timeout (0.1 s) the freshness.
+# ---------------------------------------------------------------------------------------------
+
+GIMBAL_COMMAND_ARGS = ["-p", "gimbal.mission_command_from_interceptor:=true"]
+# The tracking loop of both parameter files. With the C++ defaults (30 deg/s cap, 90 deg/s^2) a
+# 1 rad/s command would reach the wire as -300 after 0.3 s; 600 / 900 / 0.12 s put the full
+# -573 there within ~0.1 s, which is what the tests below assert.
+MISSION_ARGS = GIMBAL_COMMAND_ARGS + ["-p", "gimbal.tracking_max_rate:=600.0",
+                                      "-p", "gimbal.tracking_max_accel:=900.0",
+                                      "-p", "gimbal.tracking_filter_tau:=0.12"]
+VEHICLE_PARAMETERS = Path(__file__).resolve().parents[1] / "parameters/custom_link_parameters.yaml"
+PITCH_DOWN = -573   # 1 rad/s camera pitch-down on the wire: vendor nose-up positive, 0.1 deg/s
+EXECUTING = "MISSION gimbal: executing the guidance node's rate command"
+OWN_LAW = "MISSION gimbal: no fresh rate command from the guidance node; own LOS law"
+INVALID = "MISSION gimbal: the guidance node's rate command is invalid (valid = false); own LOS law"
+REJECTING = "Rejecting gimbal rate command"
+
+
+class _BridgeWithGimbal:
+    """One bridge with a C20S gimbal on a pty and a fake FC over TCP, alone on its ROS domain.
+    pump() streams the FC frames, publishes what the test set (the target box every iteration,
+    the command stream at 50 Hz), reads every gimbal control packet, answers it like the gimbal
+    (level attitude, the encoder of gimbal_pysim_test's default reply) and keeps `controls`.
+    cli.timeout_s is shortened: the node's exit joins the motor_idle CLI query that the fake FC
+    never answers, which otherwise adds the CLI timeout to every session.
+    parameter_file: a --params-file for the node. It goes first, right after --ros-args: in rcl a
+    file overrides every -p that precedes it on the command line (and only those), so the test's
+    own -p arguments (the ports, the pty, the camera) and extra_args win over it."""
+
+    def __init__(self, tmp_path, monkeypatch, extra_args=(), salt=0, parameter_file=None):
+        monkeypatch.setenv("ROS_DOMAIN_ID", str(171 + (os.getpid() * 7 + salt) % 50))
+        binary = Path(os.environ.get("APM_BRIDGE_TEST_BINARY",
+                      Path(__file__).resolve().parents[3] / "build/apm_bridge/custom_link_bridge_node"))
+        assert binary.is_file(), f"Build the bridge first: {binary}"
+        self.log_path = tmp_path / f"bridge_gimbal_command_{salt}.log"
+        self.server = socket.socket()
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen()
+        self.server.settimeout(5)
+        self.master, self.slave = pty.openpty()
+        os.set_blocking(self.master, False)
+        self.context = Context()
+        rclpy.init(context=self.context)
+        self.node = Node(f"gimbal_command_test_{salt}", context=self.context)
+        self.executor = SingleThreadedExecutor(context=self.context)
+        self.executor.add_node(self.node)
+        self.modes = []
+        self.node.create_subscription(String, "/fpv/gimbal_mode", lambda msg: self.modes.append(msg.data),
+                                      QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.mission_pub = self.node.create_publisher(Bool, "/fpv/mission_state", 1)
+        self.bbox_pub = self.node.create_publisher(Detection2D, "/fpv/target_bbox", 10)
+        self.command_pub = self.node.create_publisher(
+            GimbalCommand, "/fpv/gimbal_command",
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self.armed = self.offboard = self.mission = False
+        self.box = None        # (pitch, yaw) of the target LOS, published every pump iteration
+        self.command = None    # ((x, y, z) rad/s, valid) published at 50 Hz while set
+        self.controls = []
+        self.buffer = bytearray()
+        self.start = time.monotonic()
+        self.last_command_at = 0.0
+        self.process = self.connection = None
+        self.log = self.log_path.open("w")
+        self.process = subprocess.Popen([
+            str(binary), "--ros-args",
+            *(["--params-file", str(parameter_file)] if parameter_file else []),
+            "-p", "link.transport:=tcp",
+            "-p", f"link.tcp_port:={self.server.getsockname()[1]}",
+            "-p", f"gimbal_port:={os.ttyname(self.slave)}",
+            "-p", "gimbal.model:=C20S", "-p", "gimbal.home_on_connect:=false",
+            "-p", "gimbal.pitch_hold:=12.0", "-p", "gimbal.pitch_aim:=55.0",
+            "-p", "baro_compensation:=false", "-p", "cli.timeout_s:=0.3",
+            *extra_args, *CAMERA_ARGS,
+        ], stdout=self.log, stderr=subprocess.STDOUT)
+        self.connection = self.server.accept()[0]
+        self.connection.setblocking(False)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception):
+        shutdown(self.process)
+        self.connection.close()
+        self.server.close()
+        os.close(self.master)
+        os.close(self.slave)
+        self.log.close()
+        self.executor.shutdown()
+        self.node.destroy_node()
+        rclpy.shutdown(context=self.context)
+        return False
+
+    @property
+    def log_text(self):
+        return self.log_path.read_text()
+
+    def pump(self, duration):
+        deadline = time.monotonic() + duration
+        while time.monotonic() < deadline:
+            assert self.process.poll() is None, self.log_path.read_text()
+            timestamp = round((time.monotonic() - self.start) * 1e6) & 0xffffffff
+            # A full 24-byte fast frame with a level attitude (w = 16384): only then does the node
+            # compose and publish the camera attitude on /fpv/gimbal, which every box is read with.
+            self.connection.sendall(encode(0x10, struct.pack("<I10h", timestamp, 0, 0, 0, 0, 0, 1000, 16384, 0, 0, 0)))
+            self.connection.sendall(encode(0x11, struct.pack("<IIih16HB", timestamp, 101325, 200, 2000, *([1500] * 16), 87)))
+            self.connection.sendall(encode(0x12, struct.pack("<IHihBBiiiHHIH", timestamp, 24000, 0, 0, 0, 0,
+                                                              0, 0, 0, 0, 0, (1 << 13) if self.offboard else 0, int(self.armed))))
+            self.mission_pub.publish(Bool(data=self.mission))
+            if self.box is not None:
+                message = target_box(*self.box)
+                message.header.stamp = self.node.get_clock().now().to_msg()
+                message.header.frame_id = "camera_frame"
+                self.bbox_pub.publish(message)
+            if self.command is not None and time.monotonic() - self.last_command_at >= 0.02:
+                self.publish_command(*self.command)
+            try:
+                self.connection.recv(4096)
+            except BlockingIOError:
+                pass
+            try:
+                self.buffer.extend(os.read(self.master, 4096))
+            except BlockingIOError:
+                pass
+            while len(self.buffer) >= 40:
+                if self.buffer[:2] != b"\xa9\x5b":
+                    del self.buffer[0]
+                    continue
+                self.controls.append(parse_ctrl(bytes(self.buffer[:40]), time.monotonic() - self.start))
+                del self.buffer[:40]
+                os.write(self.master, build_reply(cam0=0))
+            self.executor.spin_once(timeout_sec=.005)
+            time.sleep(.005)
+
+    def publish_command(self, rate, valid=True, stamp=None):
+        """One GimbalCommand with the given rate (rad/s, camera FLU), stamped now by default."""
+        self.last_command_at = time.monotonic()
+        message = GimbalCommand()
+        message.header.stamp = self.node.get_clock().now().to_msg() if stamp is None else stamp
+        message.valid = valid
+        message.rate = Vector3(x=float(rate[0]), y=float(rate[1]), z=float(rate[2]))
+        self.command_pub.publish(message)
+
+    def wait_for(self, predicate, timeout=3):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            assert self.process.poll() is None, self.log_path.read_text()
+            assert time.monotonic() < deadline, \
+                f"Timed out; modes={self.modes}\ncontrols={[(c.op_type, c.op_value) for c in self.controls[-6:]]}\n" \
+                f"{self.log_path.read_text()}"
+            self.pump(.03)
+
+    def pitch(self):
+        return self.controls[-1].op_value[1]
+
+    def subscriptions(self, expect=None):
+        """The bridge's subscriptions as {topic: [types]}, read once the node is up and its
+        endpoints have reached this node's graph. /fpv/tracker_trigger is created right after the
+        gimbal-command subscription, in the same constructor; the endpoints are discovered one by
+        one and not in a fixed order (a read 0.3 s after the first one has missed the
+        gimbal-command one under load), so with `expect` the poll ends when that topic shows, and
+        without it only once two reads 0.4 s apart agree - that is what a "no subscription" case
+        rests on."""
+        deadline = time.monotonic() + 5
+        stable_since = None
+        previous = None
+        while True:
+            try:
+                found = dict(self.node.get_subscriber_names_and_types_by_node("custom_link_bridge", "/"))
+            except NodeNameNonExistentError:
+                found = {}
+            now = time.monotonic()
+            if expect is not None and expect in found:
+                return found
+            if "/fpv/tracker_trigger" in found and found == previous:
+                if stable_since is not None and now - stable_since >= .4:
+                    return found
+                stable_since = stable_since or now
+            else:
+                stable_since = None
+            previous = found
+            assert self.process.poll() is None, self.log_path.read_text()
+            assert now < deadline, f"the bridge's subscriptions never settled in the graph: {found}"
+            self.executor.spin_once(timeout_sec=.05)
+            time.sleep(.05)
+
+    def enter_mission(self):
+        """Disarmed AIM -> armed -> MISSION (mission_state true + OFFBOARD in the FC's mode flags):
+        the route test_actual_node_modes_and_bbox_subscription takes."""
+        self.wait_for(lambda: self.modes and self.modes[-1] == "AIM"
+                      and self.command_pub.get_subscription_count() > 0)
+        self.armed = True
+        self.pump(.1)
+        self.mission = self.offboard = True
+        self.wait_for(lambda: self.modes[-1] == "MISSION")
+
+
+def test_gimbal_command_subscription_follows_mission_command_from_interceptor(tmp_path, monkeypatch):
+    """gimbal.mission_command_from_interceptor decides whether the node subscribes
+    /fpv/gimbal_command: with the C++ default (no parameter file, -p only) there is no such
+    subscription; set, it is a quadrotor_msgs/msg/GimbalCommand subscription and the node says what
+    it does with it; the vehicle's parameter file carries true, and -p false overrides the file."""
+    with _BridgeWithGimbal(tmp_path, monkeypatch, salt=1) as bridge:
+        subscriptions = bridge.subscriptions()
+        assert "/fpv/gimbal_command" not in subscriptions, subscriptions
+        assert "guidance node's rate command" not in bridge.log_text
+    with _BridgeWithGimbal(tmp_path, monkeypatch, GIMBAL_COMMAND_ARGS, salt=2) as bridge:
+        subscriptions = bridge.subscriptions(expect="/fpv/gimbal_command")
+        assert subscriptions.get("/fpv/gimbal_command") == ["quadrotor_msgs/msg/GimbalCommand"], subscriptions
+        assert "MISSION gimbal: the guidance node's rate command on /fpv/gimbal_command is executed while fresh" \
+            in bridge.log_text
+    # The vehicle's file (mission_command_from_interceptor: true) on its own, then overridden.
+    assert yaml.safe_load(VEHICLE_PARAMETERS.read_text())["custom_link_bridge"]["ros__parameters"]["gimbal"][
+        "mission_command_from_interceptor"] is True
+    with _BridgeWithGimbal(tmp_path, monkeypatch, salt=3, parameter_file=VEHICLE_PARAMETERS) as bridge:
+        subscriptions = bridge.subscriptions(expect="/fpv/gimbal_command")
+        assert subscriptions.get("/fpv/gimbal_command") == ["quadrotor_msgs/msg/GimbalCommand"], subscriptions
+    with _BridgeWithGimbal(tmp_path, monkeypatch, ["-p", "gimbal.mission_command_from_interceptor:=false"],
+                           salt=4, parameter_file=VEHICLE_PARAMETERS) as bridge:
+        subscriptions = bridge.subscriptions()
+        assert "/fpv/gimbal_command" not in subscriptions, subscriptions
+        assert "guidance node's rate command" not in bridge.log_text
+
+
+def test_mission_executes_the_guidance_nodes_rate_command(tmp_path, monkeypatch):
+    """In MISSION a fresh command owns the pitch axis: rate.y = +1 rad/s (camera pitch-down) is on
+    the wire as -573 within ~0.1 s of the stream starting and stays while the 50 Hz stream runs;
+    (0, 0, 0) brings it to 0 the same way. No box is sent - the own law would command zero - so the
+    command is what moves the axis. Roll and yaw (absent on the C20S) stay 0, the packets stay
+    LOCK + real speed, and the one switch to the command is logged once."""
+    with _BridgeWithGimbal(tmp_path, monkeypatch, MISSION_ARGS, salt=5) as bridge:
+        bridge.enter_mission()
+        bridge.pump(.2)
+        assert all(c.op_value == [0, 0, 0] for c in bridge.controls[-10:]), \
+            [c.op_value for c in bridge.controls[-10:]]
+        began = time.monotonic()
+        bridge.command = ((0.0, 1.0, 0.0), True)
+        bridge.wait_for(lambda: bridge.pitch() == PITCH_DOWN, timeout=1)
+        assert time.monotonic() - began < .3, "the command took too long to reach the wire"
+        # Stays while the stream runs: every packet of the next 0.3 s. (A packet of another value
+        # would be the command gone stale for a tick - i.e. the stream interrupted for 0.1 s.)
+        mark = len(bridge.controls)
+        bridge.pump(.3)
+        off = [c.op_value[1] for c in bridge.controls[mark:] if c.op_value[1] != PITCH_DOWN]
+        assert not off, f"the command did not hold the axis: {off} of {len(bridge.controls) - mark}"
+        last = bridge.controls[-1]
+        assert last.wk_mode == [1, 1, 1] and last.op_type == [2, 2, 2], (last.wk_mode, last.op_type)
+        assert last.op_value[0] == last.op_value[2] == 0, last.op_value
+        bridge.command = ((0.0, 0.0, 0.0), True)
+        bridge.wait_for(lambda: bridge.pitch() == 0, timeout=1)
+        bridge.pump(.2)
+        assert all(c.op_value[1] == 0 for c in bridge.controls[-10:]), \
+            [c.op_value for c in bridge.controls[-10:]]
+        bridge.command = ((0.0, 1.0, 0.0), True)
+        bridge.wait_for(lambda: bridge.pitch() == PITCH_DOWN, timeout=1)
+        bridge.pump(.2)
+        assert all(c.op_value[1] == PITCH_DOWN for c in bridge.controls[-10:])
+        assert bridge.log_text.count(EXECUTING) == 1, bridge.log_text
+        assert OWN_LAW not in bridge.log_text
+
+
+def test_mission_gimbal_falls_back_to_its_own_law_when_the_command_stops(tmp_path, monkeypatch):
+    """The stream stops: command_timeout (0.1 s) later the own LOS law is back - one log line
+    within 0.3 s says so - and with no box the pitch rate decays from -573 to 0 through the own
+    law's filter. A restarted stream is executed again (a second "executing" line): one transition
+    each way, no more."""
+    with _BridgeWithGimbal(tmp_path, monkeypatch, MISSION_ARGS, salt=6) as bridge:
+        bridge.enter_mission()
+        bridge.command = ((0.0, 1.0, 0.0), True)
+        bridge.wait_for(lambda: bridge.pitch() == PITCH_DOWN)
+        bridge.pump(.2)
+        stopped = time.monotonic()
+        bridge.command = None
+        bridge.wait_for(lambda: OWN_LAW in bridge.log_text, timeout=1)
+        assert time.monotonic() - stopped < .3, "the own law came back more than 0.3 s after the stream stopped"
+        bridge.wait_for(lambda: bridge.pitch() == 0, timeout=2)
+        bridge.pump(.2)
+        assert all(c.op_value[1] == 0 for c in bridge.controls[-10:]), \
+            [c.op_value for c in bridge.controls[-10:]]
+        bridge.command = ((0.0, 1.0, 0.0), True)
+        bridge.wait_for(lambda: bridge.pitch() == PITCH_DOWN, timeout=1)
+        bridge.pump(.2)
+        assert all(c.op_value[1] == PITCH_DOWN for c in bridge.controls[-10:])
+        assert bridge.log_text.count(EXECUTING) == 2, bridge.log_text
+        assert bridge.log_text.count(OWN_LAW) == 1, bridge.log_text
+
+
+def test_rejected_gimbal_commands_leave_the_node_running(tmp_path, monkeypatch):
+    """A command the executor cannot take is refused with one log line and nothing else changes:
+    rate.y = NaN, a stamp 1 s ahead of the node's clock and a stamp of negative seconds - the
+    node stays up, in MISSION and answering the gimbal - and none is executed (with the stream
+    stopped the pitch decays to 0 and stays). A good command after them is executed. Without the
+    catch the first two leave the executor and the node dies; the negative one is refused before
+    rclcpp::Time can throw its std::runtime_error (which the catch of invalid_argument alone did
+    not take, found by the final review of 2026-12-29)."""
+    with _BridgeWithGimbal(tmp_path, monkeypatch, MISSION_ARGS, salt=7) as bridge:
+        bridge.enter_mission()
+        bridge.command = ((0.0, 1.0, 0.0), True)
+        bridge.wait_for(lambda: bridge.pitch() == PITCH_DOWN)
+        bridge.command = None
+        bridge.pump(.05)
+        bridge.publish_command((0.0, math.nan, 0.0))
+        bridge.wait_for(lambda: f"{REJECTING}: Non-finite gimbal rate command" in bridge.log_text, timeout=1)
+        rejected_at = time.monotonic()
+        answered = len(bridge.controls)
+        bridge.pump(.3)
+        assert bridge.process.poll() is None, bridge.log_text
+        assert bridge.modes[-1] == "MISSION", bridge.modes
+        assert len(bridge.controls) > answered + 5, "the node stopped answering the gimbal"
+        bridge.wait_for(lambda: bridge.pitch() == 0, timeout=2)
+        # The rejection line is throttled to one per 2 s: let the window pass, so the second
+        # rejection is on record too (the decay above used most of it).
+        while time.monotonic() - rejected_at < 2.2:
+            bridge.pump(.05)
+        ahead = Time(nanoseconds=bridge.node.get_clock().now().nanoseconds + 1_000_000_000).to_msg()
+        bridge.publish_command((0.0, 1.0, 0.0), stamp=ahead)
+        bridge.wait_for(lambda: f"{REJECTING}: Invalid gimbal rate command age" in bridge.log_text, timeout=1)
+        answered = len(bridge.controls)
+        bridge.pump(.3)
+        assert bridge.process.poll() is None, bridge.log_text
+        assert bridge.modes[-1] == "MISSION", bridge.modes
+        assert len(bridge.controls) > answered + 5, "the node stopped answering the gimbal"
+        assert all(c.op_value[1] == 0 for c in bridge.controls[-10:]), \
+            "a command stamped ahead of the clock was executed"
+        rejected_at = time.monotonic()
+        bridge.command = None
+        while time.monotonic() - rejected_at < 2.2:
+            bridge.pump(.05)
+        bridge.publish_command((0.0, 1.0, 0.0), stamp=TimeMsg(sec=-1, nanosec=500_000_000))
+        bridge.wait_for(lambda: f"{REJECTING}: Negative timestamp" in bridge.log_text, timeout=1)
+        answered = len(bridge.controls)
+        bridge.pump(.3)
+        assert bridge.process.poll() is None, bridge.log_text
+        assert bridge.modes[-1] == "MISSION", bridge.modes
+        assert len(bridge.controls) > answered + 5, "the node stopped answering the gimbal"
+        bridge.command = ((0.0, 1.0, 0.0), True)
+        bridge.wait_for(lambda: bridge.pitch() == PITCH_DOWN, timeout=1)
+        assert bridge.log_text.count(REJECTING) == 3, bridge.log_text
+
+
+def test_invalid_gimbal_command_leaves_the_axis_to_the_boxes(tmp_path, monkeypatch):
+    """valid = false: the executor ignores the command and runs its own law on the boxes that keep
+    arriving - the box (.4, .2) drives the pitch as it does without any command - and valid = true
+    hands the axis back to the command while the same boxes keep coming.
+
+    The own law on that box: gain 2.0 x 0.4 rad / cos(0.2) = 0.82 rad/s = 46.8 deg/s, so -468
+    once settled and about -460 after 0.5 s of the 0.12 s filter - nowhere near the -573 of the
+    command or the 0 of no law at all."""
+    own_law_band = (-470, -420)
+    with _BridgeWithGimbal(tmp_path, monkeypatch, MISSION_ARGS, salt=8) as bridge:
+        bridge.enter_mission()
+        bridge.box = (.4, .2)
+        bridge.pump(.5)
+        own_law = [c.op_value[1] for c in bridge.controls[-10:]]
+        assert all(own_law_band[0] <= value <= own_law_band[1] for value in own_law), own_law
+        bridge.command = ((0.0, 1.0, 0.0), False)
+        bridge.pump(.5)
+        own_law = [c.op_value[1] for c in bridge.controls[-10:]]
+        assert all(own_law_band[0] <= value <= own_law_band[1] for value in own_law), \
+            f"a valid=false command was executed: {own_law}"
+        assert REJECTING not in bridge.log_text
+        bridge.command = ((0.0, 1.0, 0.0), True)
+        bridge.wait_for(lambda: bridge.pitch() == PITCH_DOWN, timeout=1)
+        bridge.pump(.3)
+        assert all(c.op_value[1] == PITCH_DOWN for c in bridge.controls[-10:]), \
+            [c.op_value for c in bridge.controls[-10:]]
+        # Back to valid = false while the stream is alive: the executor says so - the invalid
+        # command, not a stream that stopped - and the box drives the axis again.
+        bridge.command = ((0.0, 1.0, 0.0), False)
+        bridge.wait_for(lambda: INVALID in bridge.log_text, timeout=1)
+        bridge.wait_for(lambda: own_law_band[0] <= bridge.pitch() <= own_law_band[1], timeout=2)
+        bridge.pump(.5)
+        own_law = [c.op_value[1] for c in bridge.controls[-10:]]
+        assert all(own_law_band[0] <= value <= own_law_band[1] for value in own_law), own_law
+        assert bridge.log_text.count(EXECUTING) == 1 and OWN_LAW not in bridge.log_text, bridge.log_text
+
+
+def test_negative_stamp_on_the_target_box_leaves_the_node_running(tmp_path, monkeypatch):
+    """The same refusal on the stream the bridge has always taken: a target box stamped with
+    negative seconds is dropped with one line, and the node stays up, in MISSION and on the next
+    good box. rclcpp::Time throws std::runtime_error on such a stamp; before the guard that throw
+    left the callback and ended the node with the FC link."""
+    own_law_band = (-470, -420)
+    with _BridgeWithGimbal(tmp_path, monkeypatch, MISSION_ARGS, salt=9) as bridge:
+        bridge.enter_mission()
+        bridge.box = (.4, .2)
+        bridge.wait_for(lambda: own_law_band[0] <= bridge.pitch() <= own_law_band[1], timeout=2)
+        negative = TimeMsg(sec=-1, nanosec=0)
+        bad_box = target_box(.4, .2)
+        bad_box.header.stamp = negative
+        bad_box.header.frame_id = "camera_frame"
+        bridge.bbox_pub.publish(bad_box)
+        bridge.wait_for(lambda: "Ignoring a target box with a negative timestamp" in bridge.log_text, timeout=2)
+        bridge.pump(.5)
+        assert bridge.process.poll() is None, bridge.log_text
+        assert bridge.modes[-1] == "MISSION", bridge.modes
+        assert all(own_law_band[0] <= c.op_value[1] <= own_law_band[1] for c in bridge.controls[-10:]), \
+            [c.op_value for c in bridge.controls[-10:]]
